@@ -6,20 +6,20 @@ status: in_progress
 pr_policy: one_slice_one_pr
 slices:
   - id: find
-    status: proposed
+    status: review
     interfaces: [Ignore, Index, Store, Fuzzy, Daemon, QueryFind, QueryStatus]
     tasks:
       - id: t1
         title: Ignore rules and file-list walk
-        status: proposed
+        status: done
         path: changes/context-engine/t1-ignore-walk.md
       - id: t2
         title: File records and the file snapshot
-        status: proposed
+        status: done
         path: changes/context-engine/t2-file-store.md
       - id: t3
         title: Fuzzy path ranking
-        status: proposed
+        status: done
         path: changes/context-engine/t3-fuzzy.md
       - id: t4
         title: Daemon, status, and find

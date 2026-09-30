@@ -1,0 +1,290 @@
+// Package cli is the context-engine command line.
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"context-engine/internal/daemon"
+	"context-engine/internal/query"
+)
+
+// Run executes one invocation. args does not include the program name.
+func Run(args []string, stdout io.Writer) int {
+	if len(args) == 0 {
+		return runStatus(nil, stdout, true)
+	}
+	switch args[0] {
+	case "--help", "-h", "help":
+		fmt.Fprint(stdout, helpText)
+		return 0
+	case "daemon":
+		return runDaemon(args[1:], stdout)
+	case "find":
+		return runFind(args[1:], stdout)
+	case "status":
+		return runStatus(args[1:], stdout, false)
+	default:
+		if strings.HasPrefix(args[0], "-") {
+			return runStatus(args, stdout, true)
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_command", Message: "unknown command"}}))
+		return 2
+	}
+}
+
+func runDaemon(args []string, stdout io.Writer) int {
+	root, _, code := parseRoot(args, stdout)
+	if code != 0 {
+		return code
+	}
+	if root == "" {
+		return rootMissing(stdout)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := daemon.Serve(ctx, root); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "root_missing", Message: err.Error()}}))
+		return 1
+	}
+	return 0
+}
+
+func runStatus(args []string, stdout io.Writer, withIntro bool) int {
+	args = reorderFlags(args, "root")
+	if code := rejectUnknown(args, stdout, "root", "json", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	asJSON := fs.Bool("json", false, "print the socket object")
+	help := fs.Bool("help", false, "show help")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, helpText)
+		return 0
+	}
+	if len(fs.Args()) > 0 {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: "unexpected argument"}}))
+		return 2
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return rootMissing(stdout)
+	}
+	resp, err := query.Call(root, query.Request{Op: "status"})
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
+		return 1
+	}
+	if *asJSON {
+		json.NewEncoder(stdout).Encode(resp)
+		if !resp.OK {
+			return 1
+		}
+		return 0
+	}
+	if !resp.OK {
+		fmt.Fprint(stdout, query.FormatError(resp))
+		return 1
+	}
+	bin := ""
+	if withIntro {
+		bin = os.Args[0]
+	}
+	fmt.Fprint(stdout, query.FormatStatus(bin, resp))
+	return 0
+}
+
+func runFind(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "root", "scope", "limit", "fields")
+	if code := rejectUnknown(args, stdout, "root", "scope", "limit", "fields", "json", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("find", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	scope := fs.String("scope", "path", "path, symbol, or both")
+	limit := fs.Int("limit", 50, "maximum hits")
+	fields := fs.String("fields", "", "extra columns")
+	asJSON := fs.Bool("json", false, "print the socket object")
+	help := fs.Bool("help", false, "show flags")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, findHelp)
+			return 0
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, findHelp)
+		return 0
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return rootMissing(stdout)
+	}
+	if *limit < 1 {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: "limit must be at least 1"}}))
+		return 1
+	}
+	req := query.Request{Op: "find", Query: strings.Join(fs.Args(), " "), Scope: *scope, Limit: *limit}
+	resp, err := query.Call(root, req)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
+		return 1
+	}
+	return writeResp(stdout, resp, *asJSON, splitFields(*fields))
+}
+
+func writeResp(stdout io.Writer, resp query.Response, asJSON bool, fields []string) int {
+	if asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.Encode(resp)
+		if !resp.OK {
+			return exitCode(resp)
+		}
+		return 0
+	}
+	if !resp.OK {
+		fmt.Fprint(stdout, query.FormatError(resp))
+		return exitCode(resp)
+	}
+	fmt.Fprint(stdout, query.FormatFind(resp, fields))
+	return 0
+}
+
+func exitCode(resp query.Response) int {
+	if resp.Error != nil && (resp.Error.Code == "unknown_flag" || resp.Error.Code == "unknown_command") {
+		return 2
+	}
+	return 1
+}
+
+func parseRoot(args []string, stdout io.Writer) (string, []string, int) {
+	fs := flag.NewFlagSet("context-engine", flag.ContinueOnError)
+	var discard bytes.Buffer
+	fs.SetOutput(&discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	help := fs.Bool("help", false, "show help")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return "", nil, 2
+	}
+	if *help {
+		fmt.Fprint(stdout, helpText)
+		return "", nil, 0
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return "", nil, rootMissing(stdout)
+	}
+	return root, fs.Args(), 0
+}
+
+func resolveRoot(flagRoot string) (string, error) {
+	root := flagRoot
+	if root == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		root = wd
+	}
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("root is not a directory")
+	}
+	return root, nil
+}
+
+func rootMissing(stdout io.Writer) int {
+	fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "root_missing", Message: "root is not a directory"}}))
+	return 1
+}
+
+func reorderFlags(args []string, valued ...string) []string {
+	takesValue := map[string]bool{}
+	for _, name := range valued {
+		takesValue[name] = true
+	}
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			positional = append(positional, arg)
+			continue
+		}
+		flags = append(flags, arg)
+		name := strings.TrimLeft(arg, "-")
+		name, _, hasEq := strings.Cut(name, "=")
+		if !hasEq && takesValue[name] && i+1 < len(args) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	return append(flags, positional...)
+}
+
+func rejectUnknown(args []string, stdout io.Writer, known ...string) int {
+	ok := map[string]bool{}
+	for _, name := range known {
+		ok[name] = true
+	}
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		name := strings.TrimLeft(arg, "-")
+		name, _, _ = strings.Cut(name, "=")
+		if !ok[name] {
+			fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: "unknown flag: " + arg}}))
+			return 2
+		}
+	}
+	return 0
+}
+
+func splitFields(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+const helpText = `context-engine [--root PATH]
+context-engine find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
+context-engine status [--root PATH] [--json]
+context-engine daemon --root PATH
+`
+
+const findHelp = `context-engine find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
+`
