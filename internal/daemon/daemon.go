@@ -2,6 +2,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"golang.org/x/sys/unix"
 
 	"context-engine/internal/fuzzy"
 	"context-engine/internal/index"
@@ -69,25 +71,29 @@ func Serve(ctx context.Context, root string) error {
 
 // Serve accepts one JSON frame per connection.
 func (d *Daemon) Serve(ctx context.Context) error {
-	dir := filepath.Join(d.root, ".context-engine")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	dirFile, err := openStateDir(d.root)
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	defer dirFile.Close()
+	dirfd := int(dirFile.Fd())
+	if err := unix.Unlinkat(dirfd, "daemon.sock", 0); err != nil && err != unix.ENOENT {
+		return err
+	}
+	dir := filepath.Join(d.root, ".context-engine")
+	if err := stateDirMatches(dirFile, dir); err != nil {
 		return err
 	}
 	sock := filepath.Join(dir, "daemon.sock")
-	os.Remove(sock)
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(sock, 0o600); err != nil {
+	if err := chmodSocket(sock); err != nil {
 		ln.Close()
 		return err
 	}
-	pidPath := filepath.Join(dir, "daemon.pid")
-	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+	if err := writePid(dirFile); err != nil {
 		ln.Close()
 		return err
 	}
@@ -96,8 +102,8 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		<-ctx.Done()
 		ln.Close()
 	}()
-	defer os.Remove(sock)
-	defer os.Remove(pidPath)
+	defer unix.Unlinkat(dirfd, "daemon.sock", 0)
+	defer unix.Unlinkat(dirfd, "daemon.pid", 0)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -136,21 +142,74 @@ func (d *Daemon) Handle(ctx context.Context, req query.Request) query.Response {
 }
 
 // Build walks the worktree, publishes the file list, and watches for edits.
+// A version-1 snapshot keeps file ids and skips the read when the size matches.
+// This slice never reaches phase symbols, so the file list is saved here.
 func (d *Daemon) Build(ctx context.Context) error {
-	files, dirs, walkErrors, err := index.Scan(d.root)
-	inputs := make([]store.Input, len(files))
-	for i, file := range files {
-		inputs[i] = store.Input{Path: file.Path, Size: file.Size, Hash: file.Hash}
+	dir, dirErr := ensureStateDir(d.root)
+	if dirErr != nil {
+		d.bumpError()
+		d.once.Do(func() { close(d.ready) })
+		return dirErr
 	}
-	d.store.PublishFiles(inputs)
+	snapDir := filepath.Join(dir, "snapshot")
+	loaded := d.store.Load(snapDir)
+	prev := map[string]store.FileRecord{}
+	if loaded {
+		for _, rec := range d.store.View().Files {
+			prev[rec.Path] = rec
+		}
+	}
+	// Size is compared first. A same-size edit made while this process is down
+	// stays cached until the size changes or a watch event reads the file.
+	files, dirs, walkErrors, err := index.ScanReusing(d.root, func(rel string, size int64) ([]byte, bool) {
+		old, ok := prev[rel]
+		if !ok || old.Size != size {
+			return nil, false
+		}
+		return old.Hash, true
+	})
+	d.publishScan(files, loaded, prev)
 	d.mu.Lock()
 	d.listed = len(files)
 	d.indexed = 0
 	d.errors += walkErrors
 	d.mu.Unlock()
+	if saveErr := d.store.Save(snapDir); saveErr != nil {
+		d.bumpError()
+	}
 	d.once.Do(func() { close(d.ready) })
 	go d.watch(ctx, dirs)
 	return err
+}
+
+func (d *Daemon) publishScan(files []index.File, loaded bool, prev map[string]store.FileRecord) {
+	if !loaded {
+		inputs := make([]store.Input, len(files))
+		for i, file := range files {
+			inputs[i] = store.Input{Path: file.Path, Size: file.Size, Hash: file.Hash}
+		}
+		d.store.PublishFiles(inputs)
+		return
+	}
+	seen := make(map[string]bool, len(files))
+	var upserts []store.Input
+	for _, file := range files {
+		seen[file.Path] = true
+		old, ok := prev[file.Path]
+		if ok && old.Size == file.Size && bytes.Equal(old.Hash, file.Hash) {
+			continue
+		}
+		upserts = append(upserts, store.Input{Path: file.Path, Size: file.Size, Hash: file.Hash})
+	}
+	var deleted []uint32
+	for path, rec := range prev {
+		if !seen[path] {
+			deleted = append(deleted, rec.ID)
+		}
+	}
+	if len(upserts) > 0 || len(deleted) > 0 {
+		d.store.Swap(store.Update{Upserts: upserts, Deleted: deleted})
+	}
 }
 
 func (d *Daemon) find(ctx context.Context, req query.Request) query.Response {
@@ -379,6 +438,97 @@ func split(rel string) []string {
 		}
 	}
 	return out
+}
+
+func ensureStateDir(root string) (string, error) {
+	dir := filepath.Join(root, ".context-engine")
+	info, err := os.Lstat(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return "", err
+		}
+		return dir, nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf(".context-engine is a symlink")
+	}
+	return dir, nil
+}
+
+func openStateDir(root string) (*os.File, error) {
+	dir, err := ensureStateDir(root)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), dir)
+	if err := f.Chmod(0o700); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := stateDirMatches(f, dir); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func stateDirMatches(f *os.File, dir string) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	lst, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if lst.Mode()&os.ModeSymlink != 0 || !os.SameFile(st, lst) {
+		return fmt.Errorf(".context-engine is a symlink")
+	}
+	return nil
+}
+
+func chmodSocket(path string) error {
+	// fchmod on a unix socket fd returns EINVAL on macOS. Lstat rejects a
+	// symlink so chmod cannot follow one out of the state directory.
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("daemon socket is a symlink")
+	}
+	return os.Chmod(path, 0o600)
+}
+
+func writePid(dir *os.File) error {
+	dirfd := int(dir.Fd())
+	var st unix.Stat_t
+	err := unix.Fstatat(dirfd, "daemon.pid", &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		if err := unix.Unlinkat(dirfd, "daemon.pid", 0); err != nil {
+			return err
+		}
+	} else if err != nil && err != unix.ENOENT {
+		return err
+	}
+	fd, err := unix.Openat(dirfd, "daemon.pid", unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0o600)
+	if err == unix.EEXIST {
+		fd, err = unix.Openat(dirfd, "daemon.pid", unix.O_WRONLY|unix.O_TRUNC|unix.O_NOFOLLOW, 0o600)
+	}
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), "daemon.pid")
+	defer f.Close()
+	_, err = fmt.Fprintf(f, "%d\n", os.Getpid())
+	return err
 }
 
 var errNotReady = errors.New("not ready")

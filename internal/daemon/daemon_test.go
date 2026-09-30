@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"sync"
@@ -112,6 +114,11 @@ func TestSocketModeAndRoundTrip(t *testing.T) {
 		if _, err := os.Stat(sock); err == nil {
 			break
 		}
+		select {
+		case err := <-errc:
+			t.Fatalf("daemon exited before the socket appeared: %v", err)
+		default:
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("socket did not appear")
 		}
@@ -164,6 +171,187 @@ func TestWatchPicksUpNewFile(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatal("watch did not list beta.go")
+}
+
+func TestSecondBuildReusesUnchangedFile(t *testing.T) {
+	root := t.TempDir()
+	keep := filepath.Join(root, "a.go")
+	edit := filepath.Join(root, "b.go")
+	if err := os.WriteFile(keep, []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(edit, []byte("package b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first := mustDaemon(t, root)
+	if err := first.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := fileByPath(t, first.store.View(), "a.go")
+	if err := os.Chmod(keep, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(keep, 0o644) })
+	if f, err := os.Open(keep); err == nil {
+		f.Close()
+		t.Skip("mode 0 file is still readable")
+	}
+	nextBody := []byte("package b\n\n")
+	if err := os.WriteFile(edit, nextBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second := mustDaemon(t, root)
+	if err := second.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if second.errors != 0 {
+		t.Fatalf("errors = %d", second.errors)
+	}
+	kept := fileByPath(t, second.store.View(), "a.go")
+	if kept.ID != before.ID || !bytes.Equal(kept.Hash, before.Hash) {
+		t.Fatalf("unchanged file id=%d hash=%x, was id=%d hash=%x", kept.ID, kept.Hash, before.ID, before.Hash)
+	}
+	changed := fileByPath(t, second.store.View(), "b.go")
+	sum := sha256.Sum256(nextBody)
+	if changed.ID != fileByPath(t, first.store.View(), "b.go").ID || !bytes.Equal(changed.Hash, sum[:]) {
+		t.Fatalf("changed file id=%d hash=%x", changed.ID, changed.Hash)
+	}
+}
+
+func TestBadSnapshotIsRebuilt(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap := filepath.Join(root, ".context-engine", "snapshot")
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "manifest.gob"), []byte("garbage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	resp := d.Handle(t.Context(), query.Request{Op: "find", Query: "alpha", Limit: 10})
+	if !resp.OK || len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" {
+		t.Fatalf("%+v", resp)
+	}
+	loaded := store.New()
+	if !loaded.Load(snap) {
+		t.Fatal("rebuilt snapshot did not load")
+	}
+	if got := loaded.View().Files; len(got) != 1 || got[0].Path != "alpha.go" {
+		t.Fatalf("%+v", loaded.View().Files)
+	}
+}
+
+func TestServeRefusesSymlinkedStateDir(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Chmod(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(outside, "marker")
+	if err := os.WriteFile(marker, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, ".context-engine")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Serve(t.Context(), root); err == nil {
+		t.Fatal("symlink state dir was accepted")
+	}
+	info, err := os.Lstat(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("outside mode %o", info.Mode().Perm())
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "daemon.sock")); !os.IsNotExist(err) {
+		t.Fatal("socket was created outside the root")
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "daemon.pid")); !os.IsNotExist(err) {
+		t.Fatal("pid was written outside the root")
+	}
+	body, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "keep" {
+		t.Fatalf("marker %q", body)
+	}
+}
+
+func TestPidSymlinkIsNotFollowed(t *testing.T) {
+	root := shortRoot(t)
+	if err := os.Mkdir(filepath.Join(root, ".context-engine"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(root, "victim.txt")
+	const secret = "SECRET-DATA-DO-NOT-LOSE"
+	if err := os.WriteFile(victim, []byte(secret), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(root, ".context-engine", "daemon.pid")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- Serve(ctx, root) }()
+	sock := filepath.Join(root, ".context-engine", "daemon.sock")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(sock); err == nil {
+			break
+		}
+		select {
+		case err := <-errc:
+			t.Fatalf("daemon exited before the socket appeared: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("socket did not appear")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	body, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != secret {
+		t.Fatalf("victim changed to %q", body)
+	}
+	pidInfo, err := os.Lstat(filepath.Join(root, ".context-engine", "daemon.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pidInfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("pid file is still a symlink")
+	}
+	cancel()
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not stop")
+	}
+}
+
+func fileByPath(t *testing.T, view *store.Snapshot, path string) store.FileRecord {
+	t.Helper()
+	for _, rec := range view.Files {
+		if rec.Path == path {
+			return rec
+		}
+	}
+	t.Fatalf("missing %s", path)
+	return store.FileRecord{}
 }
 
 func shortRoot(t *testing.T) string {

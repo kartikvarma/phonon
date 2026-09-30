@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const maxFrame = 4 << 20
@@ -128,7 +130,7 @@ func ensure(root string) error {
 		conn.Close()
 		return nil
 	}
-	os.Remove(filepath.Join(root, ".context-engine", "daemon.pid"))
+	removeStalePid(root)
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -155,6 +157,23 @@ func ensure(root string) error {
 
 func socketPath(root string) string {
 	return filepath.Join(root, ".context-engine", "daemon.sock")
+}
+
+// removeStalePid drops a leftover pid file so a dead daemon can be replaced.
+// A symlinked state directory is left untouched: Remove would follow it and
+// delete daemon.pid in whatever directory the link names.
+func removeStalePid(root string) {
+	dir := filepath.Join(root, ".context-engine")
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return
+	}
+	defer unix.Close(fd)
+	_ = unix.Unlinkat(fd, "daemon.pid", 0)
 }
 
 // FormatFind renders a find result. fields may include "score".
