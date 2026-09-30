@@ -15,7 +15,7 @@ slices:
         path: changes/context-engine/t1-ignore-walk.md
       - id: t2
         title: File records and the file snapshot
-        status: proposed
+        status: done
         path: changes/context-engine/t2-file-store.md
       - id: t3
         title: Fuzzy path ranking
