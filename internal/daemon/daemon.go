@@ -1,0 +1,384 @@
+// Package daemon serves one worktree on a user-only Unix socket.
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+
+	"context-engine/internal/fuzzy"
+	"context-engine/internal/index"
+	"context-engine/internal/query"
+	"context-engine/internal/store"
+)
+
+const defaultWait = 30 * time.Second
+
+// Daemon indexes one absolute root and answers find and status.
+type Daemon struct {
+	root  string
+	store *store.Store
+	wait  time.Duration
+
+	mu      sync.Mutex
+	listed  int
+	indexed int
+	errors  int
+
+	ready chan struct{}
+	once  sync.Once
+}
+
+// New returns a daemon for root. Root must be a directory.
+func New(root string) (*Daemon, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("root is not a directory")
+	}
+	return &Daemon{
+		root:  abs,
+		store: store.New(),
+		wait:  defaultWait,
+		ready: make(chan struct{}),
+	}, nil
+}
+
+// Serve listens on <root>/.context-engine/daemon.sock and builds the file list.
+// It returns after ctx is cancelled. The socket is removed on the way out.
+func Serve(ctx context.Context, root string) error {
+	d, err := New(root)
+	if err != nil {
+		return err
+	}
+	return d.Serve(ctx)
+}
+
+// Serve accepts one JSON frame per connection.
+func (d *Daemon) Serve(ctx context.Context) error {
+	dir := filepath.Join(d.root, ".context-engine")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	sock := filepath.Join(dir, "daemon.sock")
+	os.Remove(sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		ln.Close()
+		return err
+	}
+	pidPath := filepath.Join(dir, "daemon.pid")
+	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+		ln.Close()
+		return err
+	}
+	go d.Build(ctx)
+	go func() {
+		<-ctx.Done()
+		ln.Close()
+	}()
+	defer os.Remove(sock)
+	defer os.Remove(pidPath)
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go d.handleConn(ctx, conn)
+	}
+}
+
+func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+	var req query.Request
+	if err := query.ReadFrame(conn, &req); err != nil {
+		return
+	}
+	resp := d.Handle(ctx, req)
+	query.WriteFrame(conn, resp)
+}
+
+// Handle runs one operation.
+func (d *Daemon) Handle(ctx context.Context, req query.Request) query.Response {
+	if hasDotDot(req.Path) {
+		return d.fail("invalid_query", "path leaves the root")
+	}
+	switch req.Op {
+	case "status":
+		return d.statusResponse(true)
+	case "find":
+		return d.find(ctx, req)
+	default:
+		return d.fail("invalid_query", "unknown operation")
+	}
+}
+
+// Build walks the worktree, publishes the file list, and watches for edits.
+func (d *Daemon) Build(ctx context.Context) error {
+	files, dirs, walkErrors, err := index.Scan(d.root)
+	inputs := make([]store.Input, len(files))
+	for i, file := range files {
+		inputs[i] = store.Input{Path: file.Path, Size: file.Size, Hash: file.Hash}
+	}
+	d.store.PublishFiles(inputs)
+	d.mu.Lock()
+	d.listed = len(files)
+	d.indexed = 0
+	d.errors += walkErrors
+	d.mu.Unlock()
+	d.once.Do(func() { close(d.ready) })
+	go d.watch(ctx, dirs)
+	return err
+}
+
+func (d *Daemon) find(ctx context.Context, req query.Request) query.Response {
+	if req.Limit < 1 {
+		return d.fail("invalid_query", "limit must be at least 1")
+	}
+	scope := req.Scope
+	if scope == "" {
+		scope = "path"
+	}
+	if scope != "path" && scope != "symbol" && scope != "both" {
+		return d.fail("invalid_query", "unknown scope")
+	}
+	if err := d.waitReady(ctx); err != nil {
+		if errors.Is(err, errNotReady) {
+			return d.fail("not_ready", "file list is not published")
+		}
+		return d.fail("cancelled", "request cancelled")
+	}
+	view := d.store.View()
+	found := fuzzy.Find(view.Files, req.Query, scope, req.Limit)
+	hits := make([]query.Hit, len(found))
+	for i, hit := range found {
+		hits[i] = query.Hit{Path: hit.Path, Kind: hit.Kind, Line: hit.Line, Score: hit.Score}
+	}
+	resp := d.statusResponse(false)
+	resp.OK = true
+	resp.Partial = false
+	resp.Hits = hits
+	resp.Truncated = len(hits) == req.Limit && len(view.Files) > req.Limit && req.Query == ""
+	return resp
+}
+
+func (d *Daemon) waitReady(ctx context.Context) error {
+	timer := time.NewTimer(d.wait)
+	defer timer.Stop()
+	select {
+	case <-d.ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return errNotReady
+	}
+}
+
+func (d *Daemon) statusResponse(indexPartial bool) query.Response {
+	view := d.store.View()
+	d.mu.Lock()
+	listed := d.listed
+	indexed := d.indexed
+	errs := d.errors
+	d.mu.Unlock()
+	if listed == 0 && view != nil {
+		listed = len(view.Files)
+	}
+	phase := "walking"
+	if view != nil && view.Phase != "" {
+		phase = view.Phase
+	}
+	partial := phase != "ready"
+	if !indexPartial {
+		partial = false
+	}
+	return query.Response{
+		OK:      true,
+		Partial: partial,
+		Status: query.Status{
+			Phase:          phase,
+			Message:        message(phase, indexed, listed),
+			FilesListed:    listed,
+			FilesIndexed:   indexed,
+			FilesSymbolled: 0,
+			Partial:        phase != "ready",
+			Errors:         errs,
+		},
+	}
+}
+
+func (d *Daemon) fail(code, msg string) query.Response {
+	resp := d.statusResponse(true)
+	resp.OK = false
+	resp.Partial = false
+	resp.Error = &query.Error{Code: code, Message: msg}
+	return resp
+}
+
+func message(phase string, indexed, listed int) string {
+	switch phase {
+	case "indexing":
+		return fmt.Sprintf("Text index %d/%d. Search is partial.", indexed, listed)
+	case "ready":
+		return "Index ready."
+	default:
+		return "Indexing filenames."
+	}
+}
+
+func (d *Daemon) watch(ctx context.Context, dirs []string) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		d.bumpError()
+		return
+	}
+	defer watcher.Close()
+	for _, dir := range dirs {
+		if err := watcher.Add(dir); err != nil {
+			d.bumpError()
+		}
+	}
+	pending := map[string]time.Time{}
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			d.flushPending(pending)
+			return
+		case ev, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+			pending[ev.Name] = time.Now().Add(100 * time.Millisecond)
+			if ev.Has(fsnotify.Create) {
+				info, err := os.Lstat(ev.Name)
+				if err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+					if err := watcher.Add(ev.Name); err != nil {
+						d.bumpError()
+					}
+				}
+			}
+		case _, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+			d.bumpError()
+		case now := <-tick.C:
+			for path, due := range pending {
+				if !now.Before(due) {
+					delete(pending, path)
+					d.applyPath(path)
+				}
+			}
+		}
+	}
+}
+
+func (d *Daemon) flushPending(pending map[string]time.Time) {
+	for path := range pending {
+		d.applyPath(path)
+	}
+}
+
+func (d *Daemon) applyPath(full string) {
+	rel, err := filepath.Rel(d.root, full)
+	if err != nil {
+		return
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == "." || hasDotDot(rel) {
+		return
+	}
+	file, listed, err := index.Lookup(d.root, rel)
+	if err != nil {
+		d.bumpError()
+	}
+	id := d.fileID(rel)
+	if !listed {
+		if id != 0 {
+			d.store.Swap(store.Update{Deleted: []uint32{id}})
+		}
+		d.recount()
+		return
+	}
+	d.store.Swap(store.Update{Upserts: []store.Input{{Path: file.Path, Size: file.Size, Hash: file.Hash}}})
+	d.recount()
+}
+
+func (d *Daemon) fileID(rel string) uint32 {
+	view := d.store.View()
+	for _, file := range view.Files {
+		if file.Path == rel {
+			return file.ID
+		}
+	}
+	return 0
+}
+
+func (d *Daemon) recount() {
+	n := len(d.store.View().Files)
+	d.mu.Lock()
+	d.listed = n
+	d.mu.Unlock()
+}
+
+func (d *Daemon) bumpError() {
+	d.mu.Lock()
+	d.errors++
+	d.mu.Unlock()
+}
+
+// apply is used by the race test to swap while finds are in flight.
+func (d *Daemon) apply(update store.Update) {
+	d.store.Swap(update)
+}
+
+func hasDotDot(rel string) bool {
+	if rel == "" {
+		return false
+	}
+	for _, part := range split(rel) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func split(rel string) []string {
+	out := []string{}
+	start := 0
+	for i := 0; i <= len(rel); i++ {
+		if i == len(rel) || rel[i] == '/' || rel[i] == '\\' {
+			out = append(out, rel[start:i])
+			start = i + 1
+		}
+	}
+	return out
+}
+
+var errNotReady = errors.New("not ready")

@@ -34,16 +34,27 @@ type File struct {
 // .context-engine are skipped. errors counts directories and files that could
 // not be read. The walk does not invoke git.
 func Walk(root string) ([]File, int, error) {
+	files, _, errors, err := scan(root)
+	return files, errors, err
+}
+
+// Scan lists files and the directories the walk descended into.
+// Directory paths are absolute, so a watcher can subscribe to them.
+func Scan(root string) ([]File, []string, int, error) {
+	return scan(root)
+}
+
+func scan(root string) ([]File, []string, int, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	info, err := os.Stat(abs)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	if !info.IsDir() {
-		return nil, 0, fmt.Errorf("root is not a directory")
+		return nil, nil, 0, fmt.Errorf("root is not a directory")
 	}
 
 	rules := map[string]*ignore.Set{}
@@ -70,6 +81,7 @@ func Walk(root string) ([]File, int, error) {
 	}
 
 	var files []File
+	var dirs []string
 	errors := 0
 	err = filepath.WalkDir(abs, func(full string, d fs.DirEntry, walkErr error) error {
 		rel, relErr := filepath.Rel(abs, full)
@@ -98,6 +110,7 @@ func Walk(root string) ([]File, int, error) {
 			return nil
 		}
 		if rel == "" {
+			dirs = append(dirs, full)
 			return nil
 		}
 		if d.IsDir() {
@@ -112,6 +125,7 @@ func Walk(root string) ([]File, int, error) {
 			if rulesFor(parent).Match(rel, true) {
 				return fs.SkipDir
 			}
+			dirs = append(dirs, full)
 			return nil
 		}
 		if !d.Type().IsRegular() {
@@ -141,7 +155,80 @@ func Walk(root string) ([]File, int, error) {
 		return nil
 	})
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
-	return files, errors, err
+	return files, dirs, errors, err
+}
+
+// Lookup reports one relative file. listed is false when the path is missing,
+// ignored, a directory, or a symlink. A path that leaves root is refused.
+func Lookup(root, rel string) (File, bool, error) {
+	if rel == "" || hasDotDot(rel) {
+		return File{}, false, nil
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return File{}, false, err
+	}
+	full := filepath.Join(abs, filepath.FromSlash(rel))
+	cleaned, err := filepath.Rel(abs, full)
+	if err != nil || hasDotDot(filepath.ToSlash(cleaned)) {
+		return File{}, false, nil
+	}
+	rel = filepath.ToSlash(cleaned)
+	info, err := os.Lstat(full)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return File{}, false, nil
+		}
+		return File{}, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return File{}, false, nil
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if part == ".git" || part == ".hg" || part == ".svn" || part == ".context-engine" {
+			return File{}, false, nil
+		}
+	}
+	dir := path.Dir(rel)
+	if dir == "." {
+		dir = ""
+	}
+	if rulesAt(abs, dir).Match(rel, false) {
+		return File{}, false, nil
+	}
+	file := File{Path: rel, Size: info.Size()}
+	hash, err := contentHash(full, info.Size())
+	if err != nil {
+		return file, true, err
+	}
+	file.Hash = hash
+	return file, true, nil
+}
+
+func rulesAt(abs, dir string) *ignore.Set {
+	rules := map[string]*ignore.Set{}
+	var load func(dir string) *ignore.Set
+	load = func(dir string) *ignore.Set {
+		if set, ok := rules[dir]; ok {
+			return set
+		}
+		parent := ignore.Empty()
+		if dir != "" {
+			up := path.Dir(dir)
+			if up == "." {
+				up = ""
+			}
+			parent = load(up)
+		}
+		set := parent
+		body, err := os.ReadFile(filepath.Join(abs, filepath.FromSlash(dir), ".gitignore"))
+		if err == nil {
+			set = parent.WithFile(dir, string(body))
+		}
+		rules[dir] = set
+		return set
+	}
+	return load(dir)
 }
 
 func hasDotDot(rel string) bool {
