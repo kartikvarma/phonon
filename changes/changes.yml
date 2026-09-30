@@ -1,0 +1,63 @@
+version: 1
+id: context-engine
+title: Context engine
+kind: new-repo
+status: in_progress
+pr_policy: one_slice_one_pr
+slices:
+  - id: find
+    status: proposed
+    interfaces: [Ignore, Index, Store, Fuzzy, Daemon, QueryFind, QueryStatus]
+    tasks:
+      - id: t1
+        title: Ignore rules and file-list walk
+        status: proposed
+        path: changes/context-engine/t1-ignore-walk.md
+      - id: t2
+        title: File records and the file snapshot
+        status: proposed
+        path: changes/context-engine/t2-file-store.md
+      - id: t3
+        title: Fuzzy path ranking
+        status: proposed
+        path: changes/context-engine/t3-fuzzy.md
+      - id: t4
+        title: Daemon, status, and find
+        status: proposed
+        path: changes/context-engine/t4-daemon-find.md
+  - id: search
+    status: proposed
+    interfaces: [TrigramIndex, Searcher, QuerySearch]
+    tasks:
+      - id: t5
+        title: Trigram postings
+        status: proposed
+        path: changes/context-engine/t5-trigrams.md
+      - id: t6
+        title: Confirm, snippets, and search
+        status: proposed
+        path: changes/context-engine/t6-search.md
+  - id: symbols
+    status: proposed
+    interfaces: [GrammarCache, Extractor, Resolver, QueryDefine, QueryCallers, QueryMap]
+    tasks:
+      - id: t7
+        title: Regex outline and symbol records
+        status: proposed
+        path: changes/context-engine/t7-regex-outline.md
+      - id: t8
+        title: Grammar cache and tree-sitter extraction
+        status: proposed
+        path: changes/context-engine/t8-grammars.md
+      - id: t9
+        title: Define, callers, and map
+        status: proposed
+        path: changes/context-engine/t9-define-callers-map.md
+  - id: mcp
+    status: proposed
+    interfaces: [MCPServer]
+    tasks:
+      - id: t10
+        title: Stdio MCP with TOON tool results
+        status: proposed
+        path: changes/context-engine/t10-mcp.md

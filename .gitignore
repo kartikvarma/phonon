@@ -1,0 +1,11 @@
+# Resident index and socket for a worktree. Never walk or commit this.
+.context-engine/
+
+# Local build output
+/context-engine
+*.exe
+*.test
+/bin/
+
+# Harness local memory
+workspace.yml
