@@ -23,7 +23,7 @@ slices:
         path: changes/context-engine/t3-fuzzy.md
       - id: t4
         title: Daemon, status, and find
-        status: proposed
+        status: done
         path: changes/context-engine/t4-daemon-find.md
   - id: search
     status: proposed
