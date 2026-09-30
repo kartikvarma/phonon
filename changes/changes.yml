@@ -11,7 +11,7 @@ slices:
     tasks:
       - id: t1
         title: Ignore rules and file-list walk
-        status: proposed
+        status: done
         path: changes/context-engine/t1-ignore-walk.md
       - id: t2
         title: File records and the file snapshot
