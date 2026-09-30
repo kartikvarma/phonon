@@ -72,6 +72,14 @@ func TestCommentsAndBlankLines(t *testing.T) {
 	}
 }
 
+func TestInvalidUTF8PatternIsSkipped(t *testing.T) {
+	body := string([]byte{0xff, '\n'}) + "*.log\n"
+	set := Empty().WithFile("", body)
+	if !set.Match("a.log", false) {
+		t.Fatal("a later valid pattern must still apply")
+	}
+}
+
 func TestDoubleStarCrossesSegments(t *testing.T) {
 	set := Empty().WithFile("", "foo/**/*.log\n")
 	if !set.Match("foo/a.log", false) || !set.Match("foo/bar/a.log", false) {

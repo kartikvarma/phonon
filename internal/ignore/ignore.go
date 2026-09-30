@@ -85,12 +85,16 @@ func parseRule(dir, line string) (rule, bool) {
 	if text == "" {
 		return rule{}, false
 	}
+	re, err := compileGlob(text)
+	if err != nil {
+		return rule{}, false
+	}
 	return rule{
 		base:    dir,
 		negate:  negate,
 		dirOnly: dirOnly,
 		anyName: anyName,
-		re:      compileGlob(text),
+		re:      re,
 	}, true
 }
 
@@ -123,7 +127,7 @@ func under(base, rel string) (string, bool) {
 	return "", false
 }
 
-func compileGlob(pat string) *regexp.Regexp {
+func compileGlob(pat string) (*regexp.Regexp, error) {
 	var b strings.Builder
 	b.WriteString("^")
 	for i := 0; i < len(pat); {
@@ -151,5 +155,5 @@ func compileGlob(pat string) *regexp.Regexp {
 		i++
 	}
 	b.WriteString("$")
-	return regexp.MustCompile(b.String())
+	return regexp.Compile(b.String())
 }

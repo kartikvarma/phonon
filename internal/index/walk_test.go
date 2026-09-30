@@ -163,6 +163,81 @@ func TestWalkUnreadableDirectoryIncrementsErrors(t *testing.T) {
 	}
 }
 
+func TestLookupDoesNotFollowIntermediateSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("hidden"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	file, listed, err := Lookup(root, "escape/secret.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listed {
+		t.Fatalf("followed symlink out of root: %+v", file)
+	}
+}
+
+func TestScanReusingSkipsUnchangedSize(t *testing.T) {
+	root := t.TempDir()
+	keep := filepath.Join(root, "keep.txt")
+	if err := os.WriteFile(keep, []byte("same"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "edit.txt"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(keep, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(keep, 0o644) })
+	if f, err := os.Open(keep); err == nil {
+		f.Close()
+		t.Skip("mode 0 file is still readable")
+	}
+	files, _, errors, err := ScanReusing(root, func(rel string, size int64) ([]byte, bool) {
+		if rel == "keep.txt" && size == 4 {
+			return []byte("cached"), true
+		}
+		return nil, false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errors != 0 {
+		t.Fatalf("errors = %d", errors)
+	}
+	got := map[string]File{}
+	for _, file := range files {
+		got[file.Path] = file
+	}
+	if string(got["keep.txt"].Hash) != "cached" {
+		t.Fatalf("keep hash %q", got["keep.txt"].Hash)
+	}
+	sum := sha256.Sum256([]byte("old"))
+	if len(got["edit.txt"].Hash) == 0 || string(got["edit.txt"].Hash) == "cached" {
+		t.Fatal("changed-size file was not read")
+	}
+	if !bytesEqual(got["edit.txt"].Hash, sum[:]) {
+		t.Fatalf("edit hash = %x", got["edit.txt"].Hash)
+	}
+}
+
+func bytesEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func containsBackslash(path string) bool {
 	for _, r := range path {
 		if r == '\\' {

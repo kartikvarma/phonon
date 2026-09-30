@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"context-engine/internal/ignore"
 )
@@ -34,17 +35,23 @@ type File struct {
 // .context-engine are skipped. errors counts directories and files that could
 // not be read. The walk does not invoke git.
 func Walk(root string) ([]File, int, error) {
-	files, _, errors, err := scan(root)
+	files, _, errors, err := scan(root, nil)
 	return files, errors, err
 }
 
 // Scan lists files and the directories the walk descended into.
 // Directory paths are absolute, so a watcher can subscribe to them.
 func Scan(root string) ([]File, []string, int, error) {
-	return scan(root)
+	return scan(root, nil)
 }
 
-func scan(root string) ([]File, []string, int, error) {
+// ScanReusing lists files. reuse is consulted before a file is opened.
+// A true result supplies the hash and the file is not read.
+func ScanReusing(root string, reuse func(rel string, size int64) ([]byte, bool)) ([]File, []string, int, error) {
+	return scan(root, reuse)
+}
+
+func scan(root string, reuse func(rel string, size int64) ([]byte, bool)) ([]File, []string, int, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, nil, 0, err
@@ -145,6 +152,15 @@ func scan(root string) ([]File, []string, int, error) {
 			return nil
 		}
 		file := File{Path: rel, Size: info.Size()}
+		if reuse != nil {
+			if hash, ok := reuse(rel, info.Size()); ok {
+				if hash != nil {
+					file.Hash = append([]byte(nil), hash...)
+				}
+				files = append(files, file)
+				return nil
+			}
+		}
 		hash, hashErr := contentHash(full, info.Size())
 		if hashErr != nil {
 			errors++
@@ -168,12 +184,10 @@ func Lookup(root, rel string) (File, bool, error) {
 	if err != nil {
 		return File{}, false, err
 	}
-	full := filepath.Join(abs, filepath.FromSlash(rel))
-	cleaned, err := filepath.Rel(abs, full)
-	if err != nil || hasDotDot(filepath.ToSlash(cleaned)) {
+	full, ok := pathInside(abs, rel)
+	if !ok {
 		return File{}, false, nil
 	}
-	rel = filepath.ToSlash(cleaned)
 	info, err := os.Lstat(full)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -231,6 +245,28 @@ func rulesAt(abs, dir string) *ignore.Set {
 	return load(dir)
 }
 
+// pathInside returns the absolute path of rel when every component is a
+// real directory or a regular file under root. A symlink component is refused
+// so a later open cannot follow it out of the worktree.
+func pathInside(root, rel string) (string, bool) {
+	if rel == "" || hasDotDot(rel) || strings.HasPrefix(rel, "/") || strings.Contains(rel, `\`) {
+		return "", false
+	}
+	cur := root
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." {
+			return "", false
+		}
+		next := filepath.Join(cur, part)
+		info, err := os.Lstat(next)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return "", false
+		}
+		cur = next
+	}
+	return cur, true
+}
+
 func hasDotDot(rel string) bool {
 	for _, part := range strings.Split(rel, "/") {
 		if part == ".." {
@@ -244,7 +280,7 @@ func contentHash(full string, size int64) ([]byte, error) {
 	if size > maxHashBytes {
 		return nil, nil
 	}
-	f, err := os.Open(full)
+	f, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
