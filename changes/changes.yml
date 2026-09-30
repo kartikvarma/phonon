@@ -19,7 +19,7 @@ slices:
         path: changes/context-engine/t2-file-store.md
       - id: t3
         title: Fuzzy path ranking
-        status: proposed
+        status: done
         path: changes/context-engine/t3-fuzzy.md
       - id: t4
         title: Daemon, status, and find
