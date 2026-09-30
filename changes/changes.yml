@@ -6,7 +6,7 @@ status: in_progress
 pr_policy: one_slice_one_pr
 slices:
   - id: find
-    status: proposed
+    status: review
     interfaces: [Ignore, Index, Store, Fuzzy, Daemon, QueryFind, QueryStatus]
     tasks:
       - id: t1
