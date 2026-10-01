@@ -38,7 +38,7 @@ slices:
         status: done
         path: changes/context-engine/t6-search.md
   - id: symbols
-    status: review
+    status: done
     interfaces: [GrammarCache, Extractor, Resolver, QueryDefine, QueryCallers, QueryMap]
     tasks:
       - id: t7
