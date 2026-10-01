@@ -26,7 +26,7 @@ slices:
         status: done
         path: changes/context-engine/t4-daemon-find.md
   - id: search
-    status: review
+    status: done
     interfaces: [TrigramIndex, Searcher, QuerySearch]
     tasks:
       - id: t5
