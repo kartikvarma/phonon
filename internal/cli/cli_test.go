@@ -34,12 +34,22 @@ func TestFindTOONAndJSON(t *testing.T) {
 	waitSocket(t, root)
 
 	var out bytes.Buffer
-	code := Run([]string{"find", "alpha", "--root", root}, &out)
-	if code != 0 {
-		t.Fatalf("exit %d\n%s", code, out.String())
+	var code int
+	var text string
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		out.Reset()
+		code = Run([]string{"find", "alpha", "--root", root}, &out)
+		text = out.String()
+		if code == 0 && strings.Contains(text, "Search ready. Symbols") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("exit %d\n%s", code, text)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	text := out.String()
-	for _, want := range []string{"phase: indexing", "message: Text index 0/1. Search is partial.", "partial: false", "hits[1]{path,kind,line}:", "  alpha.go,path,0"} {
+	for _, want := range []string{"phase: symbols", "message: Search ready. Symbols 0/1.", "partial: false", "hits[1]{path,kind,line}:", "  alpha.go,path,0"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in\n%s", want, text)
 		}
@@ -59,8 +69,61 @@ func TestFindTOONAndJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out.String())
 	}
-	if !strings.Contains(out.String(), "phase: indexing") || !strings.Contains(out.String(), "description: Index one worktree") {
+	if !strings.Contains(out.String(), "phase: symbols") || !strings.Contains(out.String(), "description: Index one worktree") {
 		t.Fatalf("%s", out.String())
+	}
+}
+
+func TestSearchTOONEmptyAndFull(t *testing.T) {
+	root := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nvar hmac = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go daemon.Serve(ctx, root)
+	waitSocket(t, root)
+
+	var out bytes.Buffer
+	deadline := time.Now().Add(2 * time.Second)
+	var text string
+	for {
+		out.Reset()
+		code := Run([]string{"search", "hmac", "--root", root}, &out)
+		text = out.String()
+		if code == 0 && strings.Contains(text, "Search ready. Symbols") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("exit %d\n%s", code, text)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, want := range []string{"hits[1]{path,line,def,mid}:", "  alpha.go,2,false,hmac", "partial: false", "scanned: false"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in\n%s", want, text)
+		}
+	}
+	out.Reset()
+	code := Run([]string{"search", "nope", "--root", root}, &out)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "count: 0") || !strings.Contains(out.String(), "hits[0]:") {
+		t.Fatalf("%s", out.String())
+	}
+	out.Reset()
+	code = Run([]string{"search", "hmac", "--root", root, "--full"}, &out)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "hits[1]{path,line,def,mid,pre,post,symbol}:") {
+		t.Fatalf("%s", out.String())
+	}
+	out.Reset()
+	code = Run([]string{"search", "hmac", "--nope"}, &out)
+	if code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
+		t.Fatalf("exit %d\n%s", code, out.String())
 	}
 }
 

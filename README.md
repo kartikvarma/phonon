@@ -13,7 +13,7 @@ The approved design is in [docs/design.md](docs/design.md). Component specs:
 
 This repository reimplements that behavior. It does not import or copy the px0 source tree.
 
-The commands that run today are `context-engine` (live status), `context-engine find`, and `context-engine daemon`. Content search, symbol queries, and the MCP server are later slices.
+The commands that run today are `context-engine` (live status), `context-engine find`, `context-engine search`, and `context-engine daemon`. Symbol queries and the MCP server are later slices.
 
 ## Grammar packs
 

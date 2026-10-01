@@ -62,6 +62,71 @@ func TestSwapKeepsIDAndLeavesOldView(t *testing.T) {
 	}
 }
 
+func TestPostingsRoundTripAndReplaceOnEdit(t *testing.T) {
+	s := New()
+	s.PublishFiles([]Input{
+		{Path: "a.go", Size: 1, Hash: []byte{1}},
+		{Path: "b.go", Size: 1, Hash: []byte{2}},
+	})
+	s.Swap(Update{
+		Grams: []FileGrams{
+			{Path: "a.go", Grams: []uint32{3, 1, 3}},
+			{Path: "b.go", Grams: []uint32{1}},
+		},
+		Phase: "symbols",
+	})
+	before := s.View()
+	if before.Phase != "symbols" || !before.Files[0].Trigrammed || !before.Files[1].Trigrammed {
+		t.Fatalf("%+v", before)
+	}
+	if got := postingIDs(before, 1); len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("trigram 1 ids %v", got)
+	}
+	if got := postingIDs(before, 3); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("trigram 3 ids %v", got)
+	}
+	s.Swap(Update{
+		Upserts: []Input{{Path: "a.go", Size: 4, Hash: []byte{9}}},
+		Grams:   []FileGrams{{Path: "a.go", Grams: []uint32{5}}},
+	})
+	if len(before.Postings) != 2 || len(postingIDs(before, 1)) != 2 {
+		t.Fatal("old snapshot postings changed")
+	}
+	got := s.View()
+	if got.Files[0].ID != 1 || !bytes.Equal(got.Files[0].Hash, []byte{9}) || !got.Files[0].Trigrammed {
+		t.Fatalf("a.go %+v", got.Files[0])
+	}
+	if ids := postingIDs(got, 1); len(ids) != 1 || ids[0] != 2 {
+		t.Fatalf("trigram 1 after edit %v", ids)
+	}
+	if ids := postingIDs(got, 5); len(ids) != 1 || ids[0] != 1 {
+		t.Fatalf("trigram 5 ids %v", ids)
+	}
+	if postingIDs(got, 3) != nil {
+		t.Fatal("stale trigram 3 remained")
+	}
+	dir := filepath.Join(t.TempDir(), "snapshot")
+	if err := s.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	loaded := New()
+	if !loaded.Load(dir) {
+		t.Fatal("load failed")
+	}
+	if loaded.View().Phase != "symbols" || len(postingIDs(loaded.View(), 5)) != 1 {
+		t.Fatalf("%+v", loaded.View().Postings)
+	}
+}
+
+func postingIDs(view *Snapshot, gram uint32) []uint32 {
+	for _, post := range view.Postings {
+		if post.Trigram == gram {
+			return post.FileIDs
+		}
+	}
+	return nil
+}
+
 func TestSaveLoadRoundTrip(t *testing.T) {
 	s := New()
 	s.PublishFiles([]Input{{Path: "a.go", Size: 5, Hash: bytes.Repeat([]byte{7}, 32)}})

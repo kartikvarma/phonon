@@ -219,6 +219,38 @@ func Lookup(root, rel string) (File, bool, error) {
 	return file, true, nil
 }
 
+// Contents reads a regular file Lookup would list. A symlink component is refused.
+func Contents(root, rel string) ([]byte, error) {
+	if rel == "" || hasDotDot(rel) {
+		return nil, fmt.Errorf("path leaves the root")
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	full, ok := pathInside(abs, rel)
+	if !ok {
+		return nil, fmt.Errorf("path leaves the root")
+	}
+	f, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxHashBytes {
+		return nil, fmt.Errorf("file is not searchable")
+	}
+	buf := make([]byte, info.Size())
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
 func rulesAt(abs, dir string) *ignore.Set {
 	rules := map[string]*ignore.Set{}
 	var load func(dir string) *ignore.Set

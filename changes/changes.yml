@@ -26,16 +26,16 @@ slices:
         status: done
         path: changes/context-engine/t4-daemon-find.md
   - id: search
-    status: proposed
+    status: review
     interfaces: [TrigramIndex, Searcher, QuerySearch]
     tasks:
       - id: t5
         title: Trigram postings
-        status: proposed
+        status: done
         path: changes/context-engine/t5-trigrams.md
       - id: t6
         title: Confirm, snippets, and search
-        status: proposed
+        status: done
         path: changes/context-engine/t6-search.md
   - id: symbols
     status: proposed

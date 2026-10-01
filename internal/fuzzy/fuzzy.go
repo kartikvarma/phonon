@@ -33,6 +33,20 @@ type term struct {
 	fold string
 }
 
+// PathScore is the subsequence score of query against path.
+// A query that is not a subsequence still receives the basename and length terms.
+func PathScore(path, query string) int {
+	if strings.TrimSpace(query) == "" {
+		return 0
+	}
+	lower := foldASCII(path)
+	nameStart := strings.LastIndex(path, "/") + 1
+	file := store.FileRecord{Path: path, Lower: lower, NameStart: nameStart}
+	term := term{orig: query, fold: foldASCII(query)}
+	pos := choose(file, term, lower, alignEarly(term.fold, lower), alignLate(term.fold, lower))
+	return score(file, lower, term, pos)
+}
+
 // Find ranks files for query. scope "symbol" returns nothing until symbol
 // records exist. An empty query returns the first paths in path order.
 // limit below 1 uses 50. limit above 200 uses 200.

@@ -31,10 +31,24 @@ type FileRecord struct {
 	NameStart  int
 }
 
+// Posting lists the files whose folded bytes contain one trigram.
+// FileIDs are sorted, unique, and ascending. Postings store no offsets.
+type Posting struct {
+	Trigram uint32
+	FileIDs []uint32
+}
+
+// FileGrams is the trigram set for one path. An empty set still marks the file trigrammed.
+type FileGrams struct {
+	Path  string
+	Grams []uint32
+}
+
 // Snapshot is an immutable file list. Readers keep the pointer they received.
 type Snapshot struct {
-	Phase string
-	Files []FileRecord
+	Phase    string
+	Files    []FileRecord
+	Postings []Posting
 }
 
 // Input is a file the indexer wants stored.
@@ -45,9 +59,13 @@ type Input struct {
 }
 
 // Update is an incremental change. Deleted entries are file ids.
+// Grams replaces postings for those paths and marks them trigrammed.
+// Phase replaces the snapshot phase when it is not empty.
 type Update struct {
 	Upserts []Input
 	Deleted []uint32
+	Grams   []FileGrams
+	Phase   string
 }
 
 // Store is the single writer of snapshots. View takes a pointer under a read lock.
@@ -147,13 +165,13 @@ func (s *Store) Swap(update Update) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := s.snap
-	deleted := map[uint32]bool{}
+	dropped := map[uint32]bool{}
 	for _, id := range update.Deleted {
-		deleted[id] = true
+		dropped[id] = true
 	}
 	byPath := make(map[string]FileRecord, len(prev.Files))
 	for _, rec := range prev.Files {
-		if deleted[rec.ID] {
+		if dropped[rec.ID] {
 			continue
 		}
 		rec.Hash = cloneBytes(rec.Hash)
@@ -167,6 +185,7 @@ func (s *Store) Swap(update Update) {
 				rec.Hash = cloneBytes(in.Hash)
 				rec.Trigrammed = false
 				rec.Symbolled = false
+				dropped[rec.ID] = true
 			}
 			rec.Lower = lower
 			rec.NameStart = nameStart
@@ -183,12 +202,32 @@ func (s *Store) Swap(update Update) {
 		}
 		s.nextID++
 	}
+	posts := postingSet(prev.Postings)
+	for id := range dropped {
+		dropFile(posts, id)
+	}
+	for _, g := range update.Grams {
+		rec, ok := byPath[g.Path]
+		if !ok {
+			continue
+		}
+		dropFile(posts, rec.ID)
+		for _, gram := range uniqueU32(g.Grams) {
+			addFile(posts, gram, rec.ID)
+		}
+		rec.Trigrammed = true
+		byPath[g.Path] = rec
+	}
 	recs := make([]FileRecord, 0, len(byPath))
 	for _, rec := range byPath {
 		recs = append(recs, rec)
 	}
 	sort.Slice(recs, func(i, j int) bool { return recs[i].Path < recs[j].Path })
-	s.snap = &Snapshot{Phase: prev.Phase, Files: recs}
+	phase := prev.Phase
+	if update.Phase != "" {
+		phase = update.Phase
+	}
+	s.snap = &Snapshot{Phase: phase, Files: recs, Postings: postingList(posts)}
 }
 
 // Load reads a version-1 snapshot. A miss clears memory and returns false.
@@ -223,13 +262,19 @@ func (s *Store) Save(dir string) error {
 			os.RemoveAll(tmp)
 		}
 	}()
-	payload := diskPayload{Files: make([]diskFile, len(view.Files))}
+	payload := diskPayload{
+		Files:    make([]diskFile, len(view.Files)),
+		Postings: make([]diskPosting, len(view.Postings)),
+	}
 	for i, rec := range view.Files {
 		payload.Files[i] = diskFile{
 			ID: rec.ID, Path: rec.Path, Size: rec.Size, Hash: cloneBytes(rec.Hash),
 			Trigrammed: rec.Trigrammed, Symbolled: rec.Symbolled,
 			Lower: rec.Lower, NameStart: rec.NameStart,
 		}
+	}
+	for i, post := range view.Postings {
+		payload.Postings[i] = diskPosting{Trigram: post.Trigram, FileIDs: append([]uint32(nil), post.FileIDs...)}
 	}
 	var body bytes.Buffer
 	if err := gob.NewEncoder(&body).Encode(payload); err != nil {
@@ -303,7 +348,11 @@ func readSnapshot(dir string) (*Snapshot, uint32, bool) {
 	if phase == "" {
 		phase = "indexing"
 	}
-	return &Snapshot{Phase: phase, Files: files}, maxID + 1, true
+	posts := make([]Posting, len(payload.Postings))
+	for i, post := range payload.Postings {
+		posts[i] = Posting{Trigram: post.Trigram, FileIDs: append([]uint32(nil), post.FileIDs...)}
+	}
+	return &Snapshot{Phase: phase, Files: files, Postings: posts}, maxID + 1, true
 }
 
 func writeManifest(dir string, manifest diskManifest) error {
@@ -331,6 +380,69 @@ func writeFileSync(path string, body []byte) error {
 		return err
 	}
 	return f.Close()
+}
+
+func postingSet(postings []Posting) map[uint32][]uint32 {
+	m := make(map[uint32][]uint32, len(postings))
+	for _, post := range postings {
+		m[post.Trigram] = append([]uint32(nil), post.FileIDs...)
+	}
+	return m
+}
+
+func dropFile(m map[uint32][]uint32, id uint32) {
+	for gram, ids := range m {
+		kept := make([]uint32, 0, len(ids))
+		for _, cur := range ids {
+			if cur != id {
+				kept = append(kept, cur)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m, gram)
+			continue
+		}
+		m[gram] = kept
+	}
+}
+
+func addFile(m map[uint32][]uint32, gram, id uint32) {
+	ids := m[gram]
+	i := sort.Search(len(ids), func(n int) bool { return ids[n] >= id })
+	if i < len(ids) && ids[i] == id {
+		return
+	}
+	ids = append(ids, 0)
+	copy(ids[i+1:], ids[i:])
+	ids[i] = id
+	m[gram] = ids
+}
+
+func postingList(m map[uint32][]uint32) []Posting {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]Posting, 0, len(m))
+	for gram, ids := range m {
+		out = append(out, Posting{Trigram: gram, FileIDs: ids})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Trigram < out[j].Trigram })
+	return out
+}
+
+func uniqueU32(grams []uint32) []uint32 {
+	if len(grams) == 0 {
+		return nil
+	}
+	cp := append([]uint32(nil), grams...)
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	out := cp[:1]
+	for _, gram := range cp[1:] {
+		if gram != out[len(out)-1] {
+			out = append(out, gram)
+		}
+	}
+	return out
 }
 
 func emptySnapshot() *Snapshot {

@@ -18,6 +18,7 @@ import (
 	"context-engine/internal/fuzzy"
 	"context-engine/internal/index"
 	"context-engine/internal/query"
+	"context-engine/internal/search"
 	"context-engine/internal/store"
 )
 
@@ -29,13 +30,21 @@ type Daemon struct {
 	store *store.Store
 	wait  time.Duration
 
-	mu      sync.Mutex
-	listed  int
-	indexed int
-	errors  int
+	mu        sync.Mutex
+	listed    int
+	indexed   int
+	symbolled int
+	toSymbol  int
+	errors    int
 
 	ready chan struct{}
 	once  sync.Once
+	bg    sync.WaitGroup
+
+	snapDir  string
+	saveMu   sync.Mutex
+	dirty    bool
+	lastSave time.Time
 }
 
 // New returns a daemon for root. Root must be a directory.
@@ -97,7 +106,12 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		ln.Close()
 		return err
 	}
-	go d.Build(ctx)
+	d.bg.Add(1)
+	go func() {
+		defer d.bg.Done()
+		d.Build(ctx)
+	}()
+	defer d.bg.Wait()
 	go func() {
 		<-ctx.Done()
 		ln.Close()
@@ -136,14 +150,16 @@ func (d *Daemon) Handle(ctx context.Context, req query.Request) query.Response {
 		return d.statusResponse(true)
 	case "find":
 		return d.find(ctx, req)
+	case "search":
+		return d.search(ctx, req)
 	default:
 		return d.fail("invalid_query", "unknown operation")
 	}
 }
 
-// Build walks the worktree, publishes the file list, and watches for edits.
-// A version-1 snapshot keeps file ids and skips the read when the size matches.
-// This slice never reaches phase symbols, so the file list is saved here.
+// Build walks the worktree, publishes the file list, then the trigram postings.
+// A version-1 snapshot keeps file ids and skips the read when the size matches
+// and that file is already trigrammed. The snapshot is saved once trigrams are queryable.
 func (d *Daemon) Build(ctx context.Context) error {
 	dir, dirErr := ensureStateDir(d.root)
 	if dirErr != nil {
@@ -151,8 +167,8 @@ func (d *Daemon) Build(ctx context.Context) error {
 		d.once.Do(func() { close(d.ready) })
 		return dirErr
 	}
-	snapDir := filepath.Join(dir, "snapshot")
-	loaded := d.store.Load(snapDir)
+	d.snapDir = filepath.Join(dir, "snapshot")
+	loaded := d.store.Load(d.snapDir)
 	prev := map[string]store.FileRecord{}
 	if loaded {
 		for _, rec := range d.store.View().Files {
@@ -170,16 +186,54 @@ func (d *Daemon) Build(ctx context.Context) error {
 	})
 	d.publishScan(files, loaded, prev)
 	d.mu.Lock()
-	d.listed = len(files)
-	d.indexed = 0
 	d.errors += walkErrors
 	d.mu.Unlock()
-	if saveErr := d.store.Save(snapDir); saveErr != nil {
-		d.bumpError()
-	}
+	d.refreshCounts()
 	d.once.Do(func() { close(d.ready) })
-	go d.watch(ctx, dirs)
-	return err
+	triErr := d.indexTrigrams(ctx)
+	d.refreshCounts()
+	d.noteDirty()
+	d.flushSave(true)
+	d.bg.Add(1)
+	go func() {
+		defer d.bg.Done()
+		d.watch(ctx, dirs)
+	}()
+	if err != nil {
+		return err
+	}
+	return triErr
+}
+
+func (d *Daemon) indexTrigrams(ctx context.Context) error {
+	view := d.store.View()
+	var grams []store.FileGrams
+	for _, file := range view.Files {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if file.Trigrammed {
+			continue
+		}
+		var got []uint32
+		if file.Hash != nil {
+			body, err := index.Contents(d.root, file.Path)
+			if err != nil {
+				d.bumpError()
+			} else {
+				got = search.Trigrams(body)
+			}
+		}
+		grams = append(grams, store.FileGrams{Path: file.Path, Grams: got})
+	}
+	phase := ""
+	if view.Phase != "symbols" && view.Phase != "ready" {
+		phase = "symbols"
+	}
+	if len(grams) > 0 || phase != "" {
+		d.store.Swap(store.Update{Grams: grams, Phase: phase})
+	}
+	return nil
 }
 
 func (d *Daemon) publishScan(files []index.File, loaded bool, prev map[string]store.FileRecord) {
@@ -243,6 +297,74 @@ func (d *Daemon) find(ctx context.Context, req query.Request) query.Response {
 	return resp
 }
 
+func (d *Daemon) search(ctx context.Context, req query.Request) query.Response {
+	if req.Limit < 0 || req.PerFile < 0 {
+		return d.fail("invalid_query", "limit must be at least 1")
+	}
+	if err := d.waitSearch(ctx, req.Partial); err != nil {
+		if errors.Is(err, errNotReady) {
+			return d.fail("not_ready", "text index is not ready")
+		}
+		return d.fail("cancelled", "request cancelled")
+	}
+	view := d.store.View()
+	result, err := search.Search(ctx, d.root, view, search.Opts{
+		Query:         req.Query,
+		Regex:         req.Regex,
+		CaseSensitive: req.Case,
+		Word:          req.Word,
+		Glob:          req.Glob,
+		MaxFiles:      req.Limit,
+		MaxPerFile:    req.PerFile,
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return d.fail("cancelled", "request cancelled")
+		}
+		return d.fail("invalid_query", err.Error())
+	}
+	hits := make([]query.Hit, len(result.Hits))
+	for i, hit := range result.Hits {
+		hits[i] = query.Hit{
+			Path: hit.Path, Line: hit.Line, Pre: hit.Pre, Mid: hit.Mid, Post: hit.Post,
+			Def: hit.Def, Symbol: hit.SymbolID, Cut: hit.Cut, Runes: hit.Runes,
+		}
+	}
+	resp := d.statusResponse(false)
+	resp.OK = true
+	resp.Partial = result.Partial
+	resp.Scanned = result.Scanned
+	resp.Truncated = result.Truncated
+	resp.Hits = hits
+	return resp
+}
+
+func (d *Daemon) waitSearch(ctx context.Context, partial bool) error {
+	if err := d.waitReady(ctx); err != nil {
+		return err
+	}
+	if partial {
+		return nil
+	}
+	timer := time.NewTimer(d.wait)
+	defer timer.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		phase := d.store.View().Phase
+		if phase == "symbols" || phase == "ready" {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return errNotReady
+		case <-tick.C:
+		}
+	}
+}
+
 func (d *Daemon) waitReady(ctx context.Context) error {
 	timer := time.NewTimer(d.wait)
 	defer timer.Stop()
@@ -261,6 +383,8 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 	d.mu.Lock()
 	listed := d.listed
 	indexed := d.indexed
+	symbolled := d.symbolled
+	toSymbol := d.toSymbol
 	errs := d.errors
 	d.mu.Unlock()
 	if listed == 0 && view != nil {
@@ -279,10 +403,10 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 		Partial: partial,
 		Status: query.Status{
 			Phase:          phase,
-			Message:        message(phase, indexed, listed),
+			Message:        message(phase, indexed, listed, symbolled, toSymbol),
 			FilesListed:    listed,
 			FilesIndexed:   indexed,
-			FilesSymbolled: 0,
+			FilesSymbolled: symbolled,
 			Partial:        phase != "ready",
 			Errors:         errs,
 		},
@@ -297,10 +421,12 @@ func (d *Daemon) fail(code, msg string) query.Response {
 	return resp
 }
 
-func message(phase string, indexed, listed int) string {
+func message(phase string, indexed, listed, symbolled, toSymbol int) string {
 	switch phase {
 	case "indexing":
 		return fmt.Sprintf("Text index %d/%d. Search is partial.", indexed, listed)
+	case "symbols":
+		return fmt.Sprintf("Search ready. Symbols %d/%d.", symbolled, toSymbol)
 	case "ready":
 		return "Index ready."
 	default:
@@ -327,6 +453,7 @@ func (d *Daemon) watch(ctx context.Context, dirs []string) {
 		select {
 		case <-ctx.Done():
 			d.flushPending(pending)
+			d.flushSave(true)
 			return
 		case ev, ok := <-watcher.Events:
 			if !ok {
@@ -353,6 +480,7 @@ func (d *Daemon) watch(ctx context.Context, dirs []string) {
 					d.applyPath(path)
 				}
 			}
+			d.flushSave(false)
 		}
 	}
 }
@@ -379,13 +507,31 @@ func (d *Daemon) applyPath(full string) {
 	id := d.fileID(rel)
 	if !listed {
 		if id != 0 {
-			d.store.Swap(store.Update{Deleted: []uint32{id}})
+			d.store.Swap(store.Update{Deleted: []uint32{id}, Phase: "symbols"})
+			d.noteDirty()
 		}
-		d.recount()
+		d.refreshCounts()
 		return
 	}
-	d.store.Swap(store.Update{Upserts: []store.Input{{Path: file.Path, Size: file.Size, Hash: file.Hash}}})
-	d.recount()
+	if old, ok := d.record(rel); ok && old.Trigrammed && old.Size == file.Size && bytes.Equal(old.Hash, file.Hash) {
+		return
+	}
+	var grams []uint32
+	if file.Hash != nil {
+		body, readErr := index.Contents(d.root, rel)
+		if readErr != nil {
+			d.bumpError()
+		} else {
+			grams = search.Trigrams(body)
+		}
+	}
+	d.store.Swap(store.Update{
+		Upserts: []store.Input{{Path: file.Path, Size: file.Size, Hash: file.Hash}},
+		Grams:   []store.FileGrams{{Path: file.Path, Grams: grams}},
+		Phase:   "symbols",
+	})
+	d.noteDirty()
+	d.refreshCounts()
 }
 
 func (d *Daemon) fileID(rel string) uint32 {
@@ -398,11 +544,61 @@ func (d *Daemon) fileID(rel string) uint32 {
 	return 0
 }
 
-func (d *Daemon) recount() {
-	n := len(d.store.View().Files)
+func (d *Daemon) record(rel string) (store.FileRecord, bool) {
+	for _, file := range d.store.View().Files {
+		if file.Path == rel {
+			return file, true
+		}
+	}
+	return store.FileRecord{}, false
+}
+
+func (d *Daemon) refreshCounts() {
+	view := d.store.View()
+	listed := len(view.Files)
+	indexed := 0
+	toSymbol := 0
+	symbolled := 0
+	for _, file := range view.Files {
+		if file.Trigrammed {
+			indexed++
+		}
+		if file.Hash != nil {
+			toSymbol++
+			if file.Symbolled {
+				symbolled++
+			}
+		}
+	}
 	d.mu.Lock()
-	d.listed = n
+	d.listed = listed
+	d.indexed = indexed
+	d.toSymbol = toSymbol
+	d.symbolled = symbolled
 	d.mu.Unlock()
+}
+
+func (d *Daemon) noteDirty() {
+	d.saveMu.Lock()
+	d.dirty = true
+	d.saveMu.Unlock()
+}
+
+func (d *Daemon) flushSave(force bool) {
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
+	if d.snapDir == "" || !d.dirty {
+		return
+	}
+	if !force && time.Since(d.lastSave) < 2*time.Second {
+		return
+	}
+	if err := d.store.Save(d.snapDir); err != nil {
+		d.bumpError()
+		return
+	}
+	d.dirty = false
+	d.lastSave = time.Now()
 }
 
 func (d *Daemon) bumpError() {
