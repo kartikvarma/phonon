@@ -30,6 +30,8 @@ func Run(args []string, stdout io.Writer) int {
 		return runDaemon(args[1:], stdout)
 	case "find":
 		return runFind(args[1:], stdout)
+	case "search":
+		return runSearch(args[1:], stdout)
 	case "status":
 		return runStatus(args[1:], stdout, false)
 	default:
@@ -147,10 +149,55 @@ func runFind(args []string, stdout io.Writer) int {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
 		return 1
 	}
-	return writeResp(stdout, resp, *asJSON, splitFields(*fields))
+	return writeResp(stdout, resp, *asJSON, query.FormatFind(resp, splitFields(*fields)))
 }
 
-func writeResp(stdout io.Writer, resp query.Response, asJSON bool, fields []string) int {
+func runSearch(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "root", "glob", "fields")
+	if code := rejectUnknown(args, stdout, "root", "regex", "case", "word", "glob", "partial", "full", "fields", "json", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	regex := fs.Bool("regex", false, "treat the query as a regexp")
+	caseSensitive := fs.Bool("case", false, "match case")
+	word := fs.Bool("word", false, "match a whole word")
+	glob := fs.String("glob", "", "path pattern")
+	partial := fs.Bool("partial", false, "search before trigrams finish")
+	full := fs.Bool("full", false, "include pre, post, and symbol")
+	fields := fs.String("fields", "", "extra columns")
+	asJSON := fs.Bool("json", false, "print the socket object")
+	help := fs.Bool("help", false, "show flags")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, searchHelp)
+			return 0
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, searchHelp)
+		return 0
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return rootMissing(stdout)
+	}
+	req := query.Request{
+		Op: "search", Query: strings.Join(fs.Args(), " "), Regex: *regex, Case: *caseSensitive,
+		Word: *word, Glob: *glob, Partial: *partial,
+	}
+	resp, err := query.Call(root, req)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
+		return 1
+	}
+	return writeResp(stdout, resp, *asJSON, query.FormatSearch(resp, *full, splitFields(*fields)))
+}
+
+func writeResp(stdout io.Writer, resp query.Response, asJSON bool, text string) int {
 	if asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.Encode(resp)
@@ -163,7 +210,7 @@ func writeResp(stdout io.Writer, resp query.Response, asJSON bool, fields []stri
 		fmt.Fprint(stdout, query.FormatError(resp))
 		return exitCode(resp)
 	}
-	fmt.Fprint(stdout, query.FormatFind(resp, fields))
+	fmt.Fprint(stdout, text)
 	return 0
 }
 
@@ -282,9 +329,13 @@ func splitFields(raw string) []string {
 
 const helpText = `context-engine [--root PATH]
 context-engine find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
+context-engine search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
 context-engine status [--root PATH] [--json]
 context-engine daemon --root PATH
 `
 
 const findHelp = `context-engine find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
+`
+
+const searchHelp = `context-engine search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
 `

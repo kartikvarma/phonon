@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,10 +28,10 @@ func TestFindAfterBuild(t *testing.T) {
 	if !resp.OK {
 		t.Fatalf("%+v", resp.Error)
 	}
-	if resp.Status.Phase != "indexing" {
+	if resp.Status.Phase != "symbols" {
 		t.Fatalf("phase %s", resp.Status.Phase)
 	}
-	if resp.Status.Message != "Text index 0/1. Search is partial." {
+	if resp.Status.Message != "Search ready. Symbols 0/1." {
 		t.Fatalf("message %q", resp.Status.Message)
 	}
 	if len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" || resp.Hits[0].Kind != "path" {
@@ -171,6 +172,41 @@ func TestWatchPicksUpNewFile(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatal("watch did not list beta.go")
+}
+
+func TestSearchFindsLiteralAndEmptyResult(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nvar hmac = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	resp := d.Handle(t.Context(), query.Request{Op: "search", Query: "hmac"})
+	if !resp.OK || resp.Partial || resp.Scanned {
+		t.Fatalf("%+v %s", resp.Error, resp.Status.Message)
+	}
+	if resp.Status.Phase != "symbols" || !strings.HasPrefix(resp.Status.Message, "Search ready. Symbols") {
+		t.Fatalf("%s %s", resp.Status.Phase, resp.Status.Message)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" || resp.Hits[0].Line != 2 || resp.Hits[0].Mid != "hmac" || resp.Hits[0].Def {
+		t.Fatalf("%+v", resp.Hits)
+	}
+	empty := d.Handle(t.Context(), query.Request{Op: "search", Query: "missing"})
+	if !empty.OK || len(empty.Hits) != 0 {
+		t.Fatalf("%+v", empty)
+	}
+}
+
+func TestSearchCancelledBeforeFileList(t *testing.T) {
+	d := mustDaemon(t, t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resp := d.Handle(ctx, query.Request{Op: "search", Query: "a"})
+	if resp.OK || resp.Error == nil || resp.Error.Code != "cancelled" {
+		t.Fatalf("%+v", resp.Error)
+	}
 }
 
 func TestSecondBuildReusesUnchangedFile(t *testing.T) {
@@ -370,5 +406,6 @@ func mustDaemon(t *testing.T, root string) *Daemon {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { d.bg.Wait() })
 	return d
 }

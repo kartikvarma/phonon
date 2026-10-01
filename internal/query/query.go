@@ -21,19 +21,32 @@ const maxFrame = 4 << 20
 
 // Request is one daemon operation. Unused fields are ignored by the handler.
 type Request struct {
-	Op    string `json:"op"`
-	Query string `json:"query,omitempty"`
-	Scope string `json:"scope,omitempty"`
-	Limit int    `json:"limit,omitempty"`
-	Path  string `json:"path,omitempty"`
+	Op      string `json:"op"`
+	Query   string `json:"query,omitempty"`
+	Scope   string `json:"scope,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Regex   bool   `json:"regex,omitempty"`
+	Case    bool   `json:"case,omitempty"`
+	Word    bool   `json:"word,omitempty"`
+	Glob    string `json:"glob,omitempty"`
+	PerFile int    `json:"per_file,omitempty"`
+	Partial bool   `json:"partial,omitempty"`
 }
 
-// Hit is one find result.
+// Hit is one find or search result.
 type Hit struct {
-	Path  string `json:"path"`
-	Kind  string `json:"kind"`
-	Line  int    `json:"line"`
-	Score int    `json:"score,omitempty"`
+	Path   string `json:"path"`
+	Kind   string `json:"kind,omitempty"`
+	Line   int    `json:"line"`
+	Score  int    `json:"score,omitempty"`
+	Pre    string `json:"pre,omitempty"`
+	Mid    string `json:"mid,omitempty"`
+	Post   string `json:"post,omitempty"`
+	Def    bool   `json:"def,omitempty"`
+	Symbol uint64 `json:"symbol,omitempty"`
+	Cut    bool   `json:"cut,omitempty"`
+	Runes  int    `json:"runes,omitempty"`
 }
 
 // Status is the indexer line the client shows.
@@ -58,6 +71,7 @@ type Error struct {
 type Response struct {
 	OK        bool   `json:"ok"`
 	Partial   bool   `json:"partial"`
+	Scanned   bool   `json:"scanned,omitempty"`
 	Truncated bool   `json:"truncated"`
 	Hits      []Hit  `json:"hits,omitempty"`
 	Status    Status `json:"status"`
@@ -200,6 +214,58 @@ func FormatFind(resp Response, fields []string) string {
 	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
 	b.WriteString(table("hits", cols, rows))
 	b.WriteString(list("help", []string{"Run `context-engine search <query>`"}))
+	return b.String()
+}
+
+// FormatSearch renders a search result. full adds pre, post, and symbol.
+func FormatSearch(resp Response, full bool, fields []string) string {
+	extra := map[string]bool{}
+	if full {
+		extra["pre"] = true
+		extra["post"] = true
+		extra["symbol"] = true
+	}
+	for _, field := range fields {
+		switch field {
+		case "pre", "post", "symbol":
+			extra[field] = true
+		}
+	}
+	cols := []string{"path", "line", "def", "mid"}
+	for _, name := range []string{"pre", "post", "symbol"} {
+		if extra[name] {
+			cols = append(cols, name)
+		}
+	}
+	rows := make([][]string, len(resp.Hits))
+	for i, hit := range resp.Hits {
+		mid := hit.Mid
+		if hit.Cut && !full {
+			mid = fmt.Sprintf("%s (truncated, %d runes, use --full)", hit.Mid, hit.Runes)
+		}
+		row := []string{hit.Path, fmt.Sprintf("%d", hit.Line), fmt.Sprintf("%t", hit.Def), mid}
+		for _, name := range []string{"pre", "post", "symbol"} {
+			if !extra[name] {
+				continue
+			}
+			switch name {
+			case "pre":
+				row = append(row, hit.Pre)
+			case "post":
+				row = append(row, hit.Post)
+			case "symbol":
+				row = append(row, fmt.Sprintf("%d", hit.Symbol))
+			}
+		}
+		rows[i] = row
+	}
+	var b strings.Builder
+	b.WriteString(header(resp))
+	fmt.Fprintf(&b, "count: %d\n", len(resp.Hits))
+	fmt.Fprintf(&b, "scanned: %t\n", resp.Scanned)
+	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
+	b.WriteString(table("hits", cols, rows))
+	b.WriteString(list("help", []string{"Run `context-engine search <query> --glob <pattern>`"}))
 	return b.String()
 }
 
