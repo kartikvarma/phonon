@@ -21,17 +21,31 @@ const maxFrame = 4 << 20
 
 // Request is one daemon operation. Unused fields are ignored by the handler.
 type Request struct {
-	Op      string `json:"op"`
-	Query   string `json:"query,omitempty"`
-	Scope   string `json:"scope,omitempty"`
-	Limit   int    `json:"limit,omitempty"`
-	Path    string `json:"path,omitempty"`
-	Regex   bool   `json:"regex,omitempty"`
-	Case    bool   `json:"case,omitempty"`
-	Word    bool   `json:"word,omitempty"`
-	Glob    string `json:"glob,omitempty"`
-	PerFile int    `json:"per_file,omitempty"`
-	Partial bool   `json:"partial,omitempty"`
+	Op        string `json:"op"`
+	Query     string `json:"query,omitempty"`
+	Scope     string `json:"scope,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Regex     bool   `json:"regex,omitempty"`
+	Case      bool   `json:"case,omitempty"`
+	Word      bool   `json:"word,omitempty"`
+	Glob      string `json:"glob,omitempty"`
+	PerFile   int    `json:"per_file,omitempty"`
+	Partial   bool   `json:"partial,omitempty"`
+	Line      int    `json:"line,omitempty"`
+	Depth     int    `json:"depth,omitempty"`
+	Budget    int    `json:"budget,omitempty"`
+	Direction string `json:"direction,omitempty"`
+}
+
+// Ref is one symbol row for define, callers, or an ambiguous list.
+type Ref struct {
+	Path  string `json:"path"`
+	Line  int    `json:"line,omitempty"`
+	Kind  string `json:"kind,omitempty"`
+	Name  string `json:"name,omitempty"`
+	Sig   string `json:"sig,omitempty"`
+	Depth int    `json:"depth,omitempty"`
 }
 
 // Hit is one find or search result.
@@ -69,13 +83,17 @@ type Error struct {
 
 // Response is the socket success or failure object.
 type Response struct {
-	OK        bool   `json:"ok"`
-	Partial   bool   `json:"partial"`
-	Scanned   bool   `json:"scanned,omitempty"`
-	Truncated bool   `json:"truncated"`
-	Hits      []Hit  `json:"hits,omitempty"`
-	Status    Status `json:"status"`
-	Error     *Error `json:"error,omitempty"`
+	OK        bool     `json:"ok"`
+	Partial   bool     `json:"partial"`
+	Scanned   bool     `json:"scanned,omitempty"`
+	Truncated bool     `json:"truncated"`
+	Hits      []Hit    `json:"hits,omitempty"`
+	Symbols   []Ref    `json:"symbols,omitempty"`
+	Edges     []Ref    `json:"edges,omitempty"`
+	Ambiguous []Ref    `json:"ambiguous,omitempty"`
+	Lines     []string `json:"lines,omitempty"`
+	Status    Status   `json:"status"`
+	Error     *Error   `json:"error,omitempty"`
 }
 
 // WriteFrame writes a 4-byte big-endian length and a JSON payload.
@@ -266,6 +284,96 @@ func FormatSearch(resp Response, full bool, fields []string) string {
 	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
 	b.WriteString(table("hits", cols, rows))
 	b.WriteString(list("help", []string{"Run `context-engine search <query> --glob <pattern>`"}))
+	return b.String()
+}
+
+// FormatDefine renders one definition, or the ambiguous list when several match.
+func FormatDefine(resp Response, name string, fields []string) string {
+	cols := []string{"path", "line", "kind", "sig"}
+	showName := false
+	for _, field := range fields {
+		if field == "name" {
+			showName = true
+			cols = append(cols, "name")
+		}
+	}
+	rowsOf := func(refs []Ref) [][]string {
+		rows := make([][]string, len(refs))
+		for i, ref := range refs {
+			row := []string{ref.Path, fmt.Sprintf("%d", ref.Line), ref.Kind, ref.Sig}
+			if showName {
+				row = append(row, ref.Name)
+			}
+			rows[i] = row
+		}
+		return rows
+	}
+	var b strings.Builder
+	b.WriteString(header(resp))
+	if len(resp.Ambiguous) > 0 {
+		b.WriteString("count: 0\n")
+		b.WriteString(table("ambiguous", []string{"path", "line", "kind", "name"}, refRows(resp.Ambiguous, "path", "line", "kind", "name")))
+		b.WriteString(list("help", []string{"Run `context-engine callers " + name + " --path <path> --line <line>`"}))
+		return b.String()
+	}
+	fmt.Fprintf(&b, "count: %d\n", len(resp.Symbols))
+	b.WriteString(table("symbols", cols, rowsOf(resp.Symbols)))
+	b.WriteString(list("help", []string{"Run `context-engine callers " + name + "`"}))
+	return b.String()
+}
+
+func refRows(refs []Ref, cols ...string) [][]string {
+	rows := make([][]string, len(refs))
+	for i, ref := range refs {
+		row := make([]string, len(cols))
+		for j, col := range cols {
+			switch col {
+			case "path":
+				row[j] = ref.Path
+			case "line":
+				row[j] = fmt.Sprintf("%d", ref.Line)
+			case "kind":
+				row[j] = ref.Kind
+			case "name":
+				row[j] = ref.Name
+			case "sig":
+				row[j] = ref.Sig
+			case "depth":
+				row[j] = fmt.Sprintf("%d", ref.Depth)
+			}
+		}
+		rows[i] = row
+	}
+	return rows
+}
+
+// FormatCallers renders callers or callees. Several matches fill ambiguous and leave edges empty.
+func FormatCallers(resp Response, name string, fields []string) string {
+	cols := []string{"path", "line", "name"}
+	for _, field := range fields {
+		if field == "depth" {
+			cols = append(cols, "depth")
+		}
+	}
+	var b strings.Builder
+	b.WriteString(header(resp))
+	if len(resp.Ambiguous) > 0 {
+		b.WriteString("count: 0\n")
+		b.WriteString(table("ambiguous", []string{"path", "line", "kind", "name"}, refRows(resp.Ambiguous, "path", "line", "kind", "name")))
+		b.WriteString(list("help", []string{"Run `context-engine callers " + name + " --path <path> --line <line>`"}))
+		return b.String()
+	}
+	fmt.Fprintf(&b, "count: %d\n", len(resp.Edges))
+	b.WriteString(table("edges", cols, refRows(resp.Edges, cols...)))
+	b.WriteString(list("help", []string{"Run `context-engine define <name>`"}))
+	return b.String()
+}
+
+// FormatMap renders one signature per row.
+func FormatMap(resp Response) string {
+	var b strings.Builder
+	b.WriteString(header(resp))
+	b.WriteString(list("lines", resp.Lines))
 	return b.String()
 }
 

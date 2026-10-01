@@ -9,6 +9,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,10 +18,12 @@ import (
 	"golang.org/x/sys/unix"
 
 	"context-engine/internal/fuzzy"
+	"context-engine/internal/grammar"
 	"context-engine/internal/index"
 	"context-engine/internal/query"
 	"context-engine/internal/search"
 	"context-engine/internal/store"
+	"context-engine/internal/symbols"
 )
 
 const defaultWait = 30 * time.Second
@@ -30,12 +34,14 @@ type Daemon struct {
 	store *store.Store
 	wait  time.Duration
 
-	mu        sync.Mutex
-	listed    int
-	indexed   int
-	symbolled int
-	toSymbol  int
-	errors    int
+	mu          sync.Mutex
+	listed      int
+	indexed     int
+	symbolled   int
+	toSymbol    int
+	errors      int
+	unavailable []string
+	cache       grammar.Cache
 
 	ready chan struct{}
 	once  sync.Once
@@ -65,6 +71,7 @@ func New(root string) (*Daemon, error) {
 		store: store.New(),
 		wait:  defaultWait,
 		ready: make(chan struct{}),
+		cache: grammar.Default(),
 	}, nil
 }
 
@@ -152,6 +159,12 @@ func (d *Daemon) Handle(ctx context.Context, req query.Request) query.Response {
 		return d.find(ctx, req)
 	case "search":
 		return d.search(ctx, req)
+	case "define":
+		return d.define(ctx, req)
+	case "callers":
+		return d.callers(ctx, req)
+	case "map":
+		return d.symbolMap(ctx, req)
 	default:
 		return d.fail("invalid_query", "unknown operation")
 	}
@@ -190,7 +203,15 @@ func (d *Daemon) Build(ctx context.Context) error {
 	d.mu.Unlock()
 	d.refreshCounts()
 	d.once.Do(func() { close(d.ready) })
+	if d.cache == nil {
+		d.cache = grammar.Outline{}
+	}
+	d.cache.Start(extensions(files))
 	triErr := d.indexTrigrams(ctx)
+	d.refreshCounts()
+	d.noteDirty()
+	d.flushSave(true)
+	d.symbolPass(ctx)
 	d.refreshCounts()
 	d.noteDirty()
 	d.flushSave(true)
@@ -284,7 +305,7 @@ func (d *Daemon) find(ctx context.Context, req query.Request) query.Response {
 		return d.fail("cancelled", "request cancelled")
 	}
 	view := d.store.View()
-	found := fuzzy.Find(view.Files, req.Query, scope, req.Limit)
+	found := d.rankFind(view, req.Query, scope, req.Limit)
 	hits := make([]query.Hit, len(found))
 	for i, hit := range found {
 		hits[i] = query.Hit{Path: hit.Path, Kind: hit.Kind, Line: hit.Line, Score: hit.Score}
@@ -316,6 +337,7 @@ func (d *Daemon) search(ctx context.Context, req query.Request) query.Response {
 		Glob:          req.Glob,
 		MaxFiles:      req.Limit,
 		MaxPerFile:    req.PerFile,
+		Symbols:       view.Symbols,
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -386,7 +408,12 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 	symbolled := d.symbolled
 	toSymbol := d.toSymbol
 	errs := d.errors
+	unavailable := append([]string(nil), d.unavailable...)
 	d.mu.Unlock()
+	downloading := ""
+	if d.cache != nil {
+		downloading = d.cache.Downloading()
+	}
 	if listed == 0 && view != nil {
 		listed = len(view.Files)
 	}
@@ -403,10 +430,11 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 		Partial: partial,
 		Status: query.Status{
 			Phase:          phase,
-			Message:        message(phase, indexed, listed, symbolled, toSymbol),
+			Message:        message(phase, indexed, listed, symbolled, toSymbol, downloading, unavailable),
 			FilesListed:    listed,
 			FilesIndexed:   indexed,
 			FilesSymbolled: symbolled,
+			Grammar:        downloading,
 			Partial:        phase != "ready",
 			Errors:         errs,
 		},
@@ -421,17 +449,25 @@ func (d *Daemon) fail(code, msg string) query.Response {
 	return resp
 }
 
-func message(phase string, indexed, listed, symbolled, toSymbol int) string {
+func message(phase string, indexed, listed, symbolled, toSymbol int, downloading string, unavailable []string) string {
+	var msg string
 	switch phase {
 	case "indexing":
-		return fmt.Sprintf("Text index %d/%d. Search is partial.", indexed, listed)
+		msg = fmt.Sprintf("Text index %d/%d. Search is partial.", indexed, listed)
 	case "symbols":
-		return fmt.Sprintf("Search ready. Symbols %d/%d.", symbolled, toSymbol)
+		msg = fmt.Sprintf("Search ready. Symbols %d/%d.", symbolled, toSymbol)
+		if downloading != "" {
+			msg += " Downloading " + downloading + " grammar."
+		}
 	case "ready":
-		return "Index ready."
+		msg = "Index ready."
 	default:
-		return "Indexing filenames."
+		msg = "Indexing filenames."
 	}
+	for _, lang := range unavailable {
+		msg += " " + lang + " grammar unavailable; names in that language use the line outline."
+	}
+	return msg
 }
 
 func (d *Daemon) watch(ctx context.Context, dirs []string) {
@@ -508,12 +544,16 @@ func (d *Daemon) applyPath(full string) {
 	if !listed {
 		if id != 0 {
 			d.store.Swap(store.Update{Deleted: []uint32{id}, Phase: "symbols"})
+			d.finishPhase()
 			d.noteDirty()
 		}
 		d.refreshCounts()
 		return
 	}
 	if old, ok := d.record(rel); ok && old.Trigrammed && old.Size == file.Size && bytes.Equal(old.Hash, file.Hash) {
+		if !old.Symbolled && old.Hash != nil {
+			d.symbolOne(old)
+		}
 		return
 	}
 	var grams []uint32
@@ -530,6 +570,11 @@ func (d *Daemon) applyPath(full string) {
 		Grams:   []store.FileGrams{{Path: file.Path, Grams: grams}},
 		Phase:   "symbols",
 	})
+	if rec, ok := d.record(rel); ok && rec.Hash != nil {
+		d.symbolOne(rec)
+	} else {
+		d.finishPhase()
+	}
 	d.noteDirty()
 	d.refreshCounts()
 }
@@ -610,6 +655,254 @@ func (d *Daemon) bumpError() {
 // apply is used by the race test to swap while finds are in flight.
 func (d *Daemon) apply(update store.Update) {
 	d.store.Swap(update)
+}
+
+func (d *Daemon) symbolPass(ctx context.Context) {
+	if d.cache == nil {
+		d.cache = grammar.Outline{}
+	}
+	view := d.store.View()
+	var batches []store.FileSymbols
+	for _, file := range view.Files {
+		if ctx.Err() != nil {
+			break
+		}
+		if file.Symbolled || file.Hash == nil {
+			continue
+		}
+		batch, ok := d.extractPath(file)
+		if !ok {
+			continue
+		}
+		batches = append(batches, batch)
+	}
+	// Finish after extraction so a cached language is not held for one still downloading.
+	unavailable := d.cache.Finish(ctx)
+	d.mu.Lock()
+	d.unavailable = unavailable
+	d.mu.Unlock()
+	if len(batches) > 0 {
+		d.store.Swap(store.Update{Symbols: batches})
+	}
+	d.resolveAndPhase()
+}
+
+func (d *Daemon) symbolOne(file store.FileRecord) {
+	batch, ok := d.extractPath(file)
+	if !ok {
+		return
+	}
+	d.store.Swap(store.Update{Symbols: []store.FileSymbols{batch}})
+	d.resolveAndPhase()
+	d.noteDirty()
+	d.refreshCounts()
+}
+
+func (d *Daemon) resolveAndPhase() {
+	view := d.store.View()
+	edges := symbols.Resolve(view.Files, view.Symbols, view.Edges)
+	phase := "symbols"
+	if allSymbolled(view) {
+		phase = "ready"
+	}
+	d.store.Swap(store.Update{ReplaceEdges: true, Edges: edges, Phase: phase})
+}
+
+func (d *Daemon) finishPhase() {
+	view := d.store.View()
+	phase := "symbols"
+	if allSymbolled(view) {
+		phase = "ready"
+	}
+	if view.Phase != phase {
+		d.store.Swap(store.Update{Phase: phase})
+	}
+}
+
+func allSymbolled(view *store.Snapshot) bool {
+	for _, file := range view.Files {
+		if file.Hash != nil && !file.Symbolled {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *Daemon) extractPath(file store.FileRecord) (store.FileSymbols, bool) {
+	body, err := index.Contents(d.root, file.Path)
+	if err != nil {
+		d.bumpError()
+		syms, _, _ := symbols.FromTags(file.ID, file.Path, nil, nil, false, false)
+		return store.FileSymbols{Path: file.Path, Symbols: syms}, true
+	}
+	syms, edges := d.extractBytes(file.ID, file.Path, body)
+	return store.FileSymbols{Path: file.Path, Symbols: syms, Edges: edges}, true
+}
+
+func (d *Daemon) extractBytes(fileID uint32, filePath string, body []byte) (syms []store.Symbol, edges []store.Edge) {
+	defer func() {
+		if recover() != nil {
+			d.bumpError()
+			syms, _, _ = symbols.FromTags(fileID, filePath, body, nil, false, false)
+			edges = nil
+		}
+	}()
+	if d.cache == nil {
+		return symbols.Outline(fileID, filePath, body)
+	}
+	kind, caps, err := d.cache.Extract(filePath, body)
+	if err != nil || kind == "failed" {
+		d.bumpError()
+		syms, _, _ = symbols.FromTags(fileID, filePath, body, nil, false, false)
+		return syms, nil
+	}
+	switch kind {
+	case "tags":
+		syms, edges, failed := symbols.FromTags(fileID, filePath, body, caps, true, true)
+		if failed {
+			d.bumpError()
+		}
+		return syms, edges
+	case "notags":
+		syms, edges, _ = symbols.FromTags(fileID, filePath, body, nil, false, true)
+		return syms, edges
+	default:
+		return symbols.Outline(fileID, filePath, body)
+	}
+}
+
+func (d *Daemon) rankFind(view *store.Snapshot, raw, scope string, limit int) []fuzzy.Hit {
+	queryText := strings.TrimSpace(raw)
+	var found []fuzzy.Hit
+	if scope != "symbol" || queryText == "" {
+		found = fuzzy.Find(view.Files, raw, "path", limit)
+	}
+	if scope != "path" && queryText != "" {
+		found = append(found, symbols.FindSymbols(view, raw, limit)...)
+	}
+	if scope == "both" && queryText != "" {
+		sort.SliceStable(found, func(i, j int) bool {
+			if found[i].Score != found[j].Score {
+				return found[i].Score > found[j].Score
+			}
+			if found[i].Path != found[j].Path {
+				return found[i].Path < found[j].Path
+			}
+			return found[i].Line < found[j].Line
+		})
+		if len(found) > limit {
+			found = found[:limit]
+		}
+	}
+	return found
+}
+
+func (d *Daemon) define(ctx context.Context, req query.Request) query.Response {
+	if !req.Partial {
+		if err := d.waitSymbols(ctx); err != nil {
+			return d.waitErr(err, "symbol index is not ready")
+		}
+	}
+	resp := d.statusResponse(true)
+	resp.OK = true
+	if strings.TrimSpace(req.Query) == "" {
+		return resp
+	}
+	view := d.store.View()
+	matches := symbols.Define(view, req.Query)
+	if len(matches) > 1 {
+		resp.Ambiguous = refs(view, matches, 0)
+		return resp
+	}
+	resp.Symbols = refs(view, matches, 0)
+	return resp
+}
+
+func (d *Daemon) callers(ctx context.Context, req query.Request) query.Response {
+	if req.Depth < 0 || req.Line < 0 {
+		return d.fail("invalid_query", "limit must be at least 1")
+	}
+	if req.Depth > 2 {
+		return d.fail("invalid_query", "depth must be at most 2")
+	}
+	direction := req.Direction
+	if direction == "" {
+		direction = "in"
+	}
+	if direction != "in" && direction != "out" {
+		return d.fail("invalid_query", "unknown direction")
+	}
+	if err := d.waitSymbols(ctx); err != nil {
+		return d.waitErr(err, "symbol index is not ready")
+	}
+	resp := d.statusResponse(true)
+	resp.OK = true
+	if strings.TrimSpace(req.Query) == "" {
+		return resp
+	}
+	view := d.store.View()
+	hits, amb := symbols.Calls(view, req.Query, req.Path, req.Line, direction, req.Depth)
+	if len(amb) > 0 {
+		resp.Ambiguous = refs(view, amb, 0)
+		return resp
+	}
+	resp.Edges = make([]query.Ref, len(hits))
+	for i, hit := range hits {
+		resp.Edges[i] = query.Ref{Path: hit.Path, Line: hit.Line, Name: hit.Name, Kind: hit.Kind, Depth: hit.Depth}
+	}
+	return resp
+}
+
+func (d *Daemon) symbolMap(ctx context.Context, req query.Request) query.Response {
+	if req.Budget < 0 {
+		return d.fail("invalid_query", "limit must be at least 1")
+	}
+	if err := d.waitSymbols(ctx); err != nil {
+		return d.waitErr(err, "symbol index is not ready")
+	}
+	resp := d.statusResponse(true)
+	resp.OK = true
+	resp.Lines = symbols.Map(d.store.View(), req.Query, req.Budget)
+	return resp
+}
+
+func (d *Daemon) waitSymbols(ctx context.Context) error {
+	return d.waitSearch(ctx, false)
+}
+
+func (d *Daemon) waitErr(err error, notReady string) query.Response {
+	if errors.Is(err, errNotReady) {
+		return d.fail("not_ready", notReady)
+	}
+	return d.fail("cancelled", "request cancelled")
+}
+
+func refs(view *store.Snapshot, syms []store.Symbol, depth int) []query.Ref {
+	paths := map[uint32]string{}
+	for _, file := range view.Files {
+		paths[file.ID] = file.Path
+	}
+	out := make([]query.Ref, len(syms))
+	for i, sym := range syms {
+		out[i] = query.Ref{
+			Path: paths[sym.FileID], Line: sym.StartLine, Kind: sym.Kind, Name: sym.Name, Sig: sym.Sig, Depth: depth,
+		}
+	}
+	return out
+}
+
+func extensions(files []index.File) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, file := range files {
+		ext := strings.ToLower(filepath.Ext(file.Path))
+		if ext == "" || seen[ext] {
+			continue
+		}
+		seen[ext] = true
+		out = append(out, ext)
+	}
+	return out
 }
 
 func hasDotDot(rel string) bool {

@@ -15,6 +15,7 @@ import (
 	"context-engine/internal/fuzzy"
 	"context-engine/internal/index"
 	"context-engine/internal/store"
+	"context-engine/internal/symbols"
 )
 
 const (
@@ -38,6 +39,7 @@ type Opts struct {
 	Glob          string
 	MaxFiles      int
 	MaxPerFile    int
+	Symbols       []store.Symbol
 }
 
 // Hit is one confirmed line.
@@ -339,10 +341,17 @@ func confirmFile(root string, file store.FileRecord, opts Opts, needle []byte, r
 				return hits, nil
 			}
 			pre, mid, post, cut := snippet(line, span[0], span[1])
-			hits = append(hits, Hit{
+			hit := Hit{
 				Path: file.Path, Line: n + 1, Pre: pre, Mid: mid, Post: post,
 				Start: span[0], Cut: cut, Runes: utf8.RuneCountInString(line),
-			})
+			}
+			if !opts.Regex && symbols.DeclLine(file.Path, line, opts.Query) {
+				hit.Def = true
+			}
+			if file.Symbolled {
+				hit.SymbolID = symbols.Enclosing(opts.Symbols, file.ID, n+1)
+			}
+			hits = append(hits, hit)
 		}
 	}
 	return hits, nil
