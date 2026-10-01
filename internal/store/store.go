@@ -44,11 +44,42 @@ type FileGrams struct {
 	Grams []uint32
 }
 
+// Symbol is one name in a file. ID is (uint64(fileId) << 32) | local.
+// Local 0 is the file container. Sig is the declaration's first line, cut at 200 runes.
+type Symbol struct {
+	ID        uint64
+	FileID    uint32
+	Name      string
+	Kind      string
+	StartLine int
+	EndLine   int
+	Sig       string
+	SpanKnown bool
+}
+
+// Edge connects two symbols. An unresolved edge keeps To at 0 and the raw name in Unresolved.
+type Edge struct {
+	Kind       string
+	From       uint64
+	To         uint64
+	Confidence string
+	Unresolved string
+}
+
+// FileSymbols replaces one file's symbols and the edges that leave it.
+type FileSymbols struct {
+	Path    string
+	Symbols []Symbol
+	Edges   []Edge
+}
+
 // Snapshot is an immutable file list. Readers keep the pointer they received.
 type Snapshot struct {
 	Phase    string
 	Files    []FileRecord
 	Postings []Posting
+	Symbols  []Symbol
+	Edges    []Edge
 }
 
 // Input is a file the indexer wants stored.
@@ -60,12 +91,17 @@ type Input struct {
 
 // Update is an incremental change. Deleted entries are file ids.
 // Grams replaces postings for those paths and marks them trigrammed.
+// Symbols replaces symbols and outgoing edges for those paths and marks them symbolled.
 // Phase replaces the snapshot phase when it is not empty.
 type Update struct {
 	Upserts []Input
 	Deleted []uint32
 	Grams   []FileGrams
-	Phase   string
+	Symbols []FileSymbols
+	// ReplaceEdges installs Edges as the whole edge list.
+	ReplaceEdges bool
+	Edges        []Edge
+	Phase        string
 }
 
 // Store is the single writer of snapshots. View takes a pointer under a read lock.
@@ -218,16 +254,60 @@ func (s *Store) Swap(update Update) {
 		rec.Trigrammed = true
 		byPath[g.Path] = rec
 	}
+	replaced := map[uint32]bool{}
+	for _, batch := range update.Symbols {
+		rec, ok := byPath[batch.Path]
+		if !ok {
+			continue
+		}
+		replaced[rec.ID] = true
+		rec.Symbolled = true
+		byPath[batch.Path] = rec
+	}
 	recs := make([]FileRecord, 0, len(byPath))
 	for _, rec := range byPath {
 		recs = append(recs, rec)
 	}
 	sort.Slice(recs, func(i, j int) bool { return recs[i].Path < recs[j].Path })
+	syms := make([]Symbol, 0, len(prev.Symbols))
+	for _, sym := range prev.Symbols {
+		if dropped[sym.FileID] || replaced[sym.FileID] {
+			continue
+		}
+		syms = append(syms, sym)
+	}
+	edges := make([]Edge, 0, len(prev.Edges))
+	for _, edge := range prev.Edges {
+		from := uint32(edge.From >> 32)
+		to := uint32(edge.To >> 32)
+		if dropped[from] || replaced[from] {
+			continue
+		}
+		// The other file still names this target. Keep that name so Resolve can rebind it.
+		if edge.To != 0 && (dropped[to] || replaced[to]) {
+			if edge.Unresolved == "" {
+				continue
+			}
+			edge.To = 0
+			edge.Confidence = "inferred"
+		}
+		edges = append(edges, edge)
+	}
+	for _, batch := range update.Symbols {
+		if _, ok := byPath[batch.Path]; !ok {
+			continue
+		}
+		syms = append(syms, batch.Symbols...)
+		edges = append(edges, batch.Edges...)
+	}
+	if update.ReplaceEdges {
+		edges = append([]Edge(nil), update.Edges...)
+	}
 	phase := prev.Phase
 	if update.Phase != "" {
 		phase = update.Phase
 	}
-	s.snap = &Snapshot{Phase: phase, Files: recs, Postings: postingList(posts)}
+	s.snap = &Snapshot{Phase: phase, Files: recs, Postings: postingList(posts), Symbols: syms, Edges: edges}
 }
 
 // Load reads a version-1 snapshot. A miss clears memory and returns false.
@@ -265,6 +345,8 @@ func (s *Store) Save(dir string) error {
 	payload := diskPayload{
 		Files:    make([]diskFile, len(view.Files)),
 		Postings: make([]diskPosting, len(view.Postings)),
+		Symbols:  make([]diskSymbol, len(view.Symbols)),
+		Edges:    make([]diskEdge, len(view.Edges)),
 	}
 	for i, rec := range view.Files {
 		payload.Files[i] = diskFile{
@@ -275,6 +357,18 @@ func (s *Store) Save(dir string) error {
 	}
 	for i, post := range view.Postings {
 		payload.Postings[i] = diskPosting{Trigram: post.Trigram, FileIDs: append([]uint32(nil), post.FileIDs...)}
+	}
+	for i, sym := range view.Symbols {
+		payload.Symbols[i] = diskSymbol{
+			ID: sym.ID, FileID: sym.FileID, Name: sym.Name, Kind: sym.Kind,
+			StartLine: sym.StartLine, EndLine: sym.EndLine, Sig: sym.Sig, SpanKnown: sym.SpanKnown,
+		}
+	}
+	for i, edge := range view.Edges {
+		payload.Edges[i] = diskEdge{
+			Kind: edge.Kind, From: edge.From, To: edge.To,
+			Confidence: edge.Confidence, Unresolved: edge.Unresolved,
+		}
 	}
 	var body bytes.Buffer
 	if err := gob.NewEncoder(&body).Encode(payload); err != nil {
@@ -352,7 +446,21 @@ func readSnapshot(dir string) (*Snapshot, uint32, bool) {
 	for i, post := range payload.Postings {
 		posts[i] = Posting{Trigram: post.Trigram, FileIDs: append([]uint32(nil), post.FileIDs...)}
 	}
-	return &Snapshot{Phase: phase, Files: files, Postings: posts}, maxID + 1, true
+	syms := make([]Symbol, len(payload.Symbols))
+	for i, sym := range payload.Symbols {
+		syms[i] = Symbol{
+			ID: sym.ID, FileID: sym.FileID, Name: sym.Name, Kind: sym.Kind,
+			StartLine: sym.StartLine, EndLine: sym.EndLine, Sig: sym.Sig, SpanKnown: sym.SpanKnown,
+		}
+	}
+	edges := make([]Edge, len(payload.Edges))
+	for i, edge := range payload.Edges {
+		edges[i] = Edge{
+			Kind: edge.Kind, From: edge.From, To: edge.To,
+			Confidence: edge.Confidence, Unresolved: edge.Unresolved,
+		}
+	}
+	return &Snapshot{Phase: phase, Files: files, Postings: posts, Symbols: syms, Edges: edges}, maxID + 1, true
 }
 
 func writeManifest(dir string, manifest diskManifest) error {
