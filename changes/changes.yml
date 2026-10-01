@@ -38,20 +38,20 @@ slices:
         status: done
         path: changes/context-engine/t6-search.md
   - id: symbols
-    status: proposed
+    status: review
     interfaces: [GrammarCache, Extractor, Resolver, QueryDefine, QueryCallers, QueryMap]
     tasks:
       - id: t7
         title: Regex outline and symbol records
-        status: proposed
+        status: done
         path: changes/context-engine/t7-regex-outline.md
       - id: t8
         title: Grammar cache and tree-sitter extraction
-        status: proposed
+        status: done
         path: changes/context-engine/t8-grammars.md
       - id: t9
         title: Define, callers, and map
-        status: proposed
+        status: done
         path: changes/context-engine/t9-define-callers-map.md
   - id: mcp
     status: proposed

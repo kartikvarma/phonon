@@ -2,17 +2,17 @@
 
 - **id:** t8
 - **slice:** symbols
-- **status:** proposed
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] Grammars come from one pinned tree-sitter-language-pack release. Only languages whose extensions appear are downloaded.
-- [ ] Cache path is `os.UserCacheDir()/context-engine/grammars/<pack-version>/`, shared across worktrees, not inside the worktree.
-- [ ] Download may overlap the trigram pass. Extraction waits until trigrams are done and that language's download has finished or failed.
-- [ ] Extraction uses `tags.scm` captures. A grammar with no `tags.scm` yields the file container only and is not an error.
-- [ ] A failed or offline download sets the unavailable sentence on `message` and uses the regex outline for that language. Search results already published stay valid.
-- [ ] A parser panic does not fall through to the regex outline.
-- [ ] Tests inject a fake downloader and do not touch the network.
+- [x]  Grammars come from one pinned tree-sitter-language-pack release. Only languages whose extensions appear are downloaded.
+- [x]  Cache path is `os.UserCacheDir()/context-engine/grammars/<pack-version>/`, shared across worktrees, not inside the worktree.
+- [x]  Download may overlap the trigram pass. Extraction waits until trigrams are done and that language's download has finished or failed.
+- [x]  Extraction uses `tags.scm` captures. A grammar with no `tags.scm` yields the file container only and is not an error.
+- [x]  A failed or offline download sets the unavailable sentence on `message` and uses the regex outline for that language. Search results already published stay valid.
+- [x]  A parser panic does not fall through to the regex outline.
+- [x]  Tests inject a fake downloader and do not touch the network.
 
 ## Interfaces this task owns
 
