@@ -2,14 +2,14 @@
 
 - **id:** t5
 - **slice:** search
-- **status:** proposed
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] Trigrams are overlapping 3-byte windows over ASCII-folded bytes. Postings are sorted unique file ids and store no offsets.
-- [ ] The file list is already published before trigrams replace the snapshot.
-- [ ] An incremental edit drops that file's postings and rebuilds them from the new bytes. Untouched files keep their ids.
-- [ ] The snapshot written once the phase first reaches the trigram-complete phase includes postings. A bad version is still a full rebuild.
+- [x] Trigrams are overlapping 3-byte windows over ASCII-folded bytes. Postings are sorted unique file ids and store no offsets.
+- [x] The file list is already published before trigrams replace the snapshot.
+- [x] An incremental edit drops that file's postings and rebuilds them from the new bytes. Untouched files keep their ids.
+- [x] The snapshot written once the phase first reaches the trigram-complete phase includes postings. A bad version is still a full rebuild.
 
 ## Interfaces this task owns
 
