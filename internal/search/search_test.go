@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"context-engine/internal/store"
+	"context-engine/internal/symbols"
 )
 
 func TestTrigramsAreFoldedOverlappingWindows(t *testing.T) {
@@ -166,6 +167,28 @@ func TestWordMatchDoesNotHitPrefix(t *testing.T) {
 	}
 	if len(res.Hits) != 1 || res.Hits[0].Line != 2 {
 		t.Fatalf("%+v", res.Hits)
+	}
+}
+
+func TestDefiningLineRanksFirst(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "a.go", "package a\n\nfunc Foo() {}\nvar x = Foo()\n")
+	view := indexed(t, root, "a.go")
+	file := view.Files[0]
+	view.Files[0].Symbolled = true
+	view.Symbols = []store.Symbol{{
+		ID: symbols.ID(file.ID, 1), FileID: file.ID, Name: "Foo", Kind: "func",
+		StartLine: 3, EndLine: 4, SpanKnown: true,
+	}}
+	res, err := Search(context.Background(), root, view, Opts{Query: "Foo", Symbols: view.Symbols})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) < 2 || !res.Hits[0].Def || res.Hits[0].Line != 3 || res.Hits[1].Def {
+		t.Fatalf("%+v", res.Hits)
+	}
+	if res.Hits[0].SymbolID != symbols.ID(file.ID, 1) || res.Hits[1].SymbolID != symbols.ID(file.ID, 1) {
+		t.Fatalf("symbol ids %+v", res.Hits)
 	}
 }
 

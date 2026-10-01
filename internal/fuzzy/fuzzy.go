@@ -33,6 +33,21 @@ type term struct {
 	fold string
 }
 
+// Match scores query as a subsequence of text, using the same rules as a path
+// whose basename is the whole text. ok is false when query is not a subsequence.
+func Match(text, query string) (int, bool) {
+	if strings.TrimSpace(query) == "" {
+		return 0, false
+	}
+	lower := foldASCII(text)
+	file := store.FileRecord{Path: text, Lower: lower, NameStart: 0}
+	hit, ok := matchFile(file, splitTerms(query))
+	if !ok {
+		return 0, false
+	}
+	return hit.Score, true
+}
+
 // PathScore is the subsequence score of query against path.
 // A query that is not a subsequence still receives the basename and length terms.
 func PathScore(path, query string) int {

@@ -32,6 +32,12 @@ func Run(args []string, stdout io.Writer) int {
 		return runFind(args[1:], stdout)
 	case "search":
 		return runSearch(args[1:], stdout)
+	case "define":
+		return runDefine(args[1:], stdout)
+	case "callers":
+		return runCallers(args[1:], stdout)
+	case "map":
+		return runMap(args[1:], stdout)
 	case "status":
 		return runStatus(args[1:], stdout, false)
 	default:
@@ -197,6 +203,124 @@ func runSearch(args []string, stdout io.Writer) int {
 	return writeResp(stdout, resp, *asJSON, query.FormatSearch(resp, *full, splitFields(*fields)))
 }
 
+func runDefine(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "root", "fields")
+	if code := rejectUnknown(args, stdout, "root", "partial", "fields", "json", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("define", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	partial := fs.Bool("partial", false, "return before the symbol pass starts")
+	fields := fs.String("fields", "", "extra columns")
+	asJSON := fs.Bool("json", false, "print the socket object")
+	help := fs.Bool("help", false, "show flags")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, defineHelp)
+			return 0
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, defineHelp)
+		return 0
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return rootMissing(stdout)
+	}
+	name := strings.Join(fs.Args(), " ")
+	resp, err := query.Call(root, query.Request{Op: "define", Query: name, Partial: *partial})
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
+		return 1
+	}
+	return writeResp(stdout, resp, *asJSON, query.FormatDefine(resp, name, splitFields(*fields)))
+}
+
+func runCallers(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "root", "depth", "path", "line", "fields")
+	if code := rejectUnknown(args, stdout, "root", "out", "depth", "path", "line", "fields", "json", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("callers", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	out := fs.Bool("out", false, "walk callees")
+	depth := fs.Int("depth", 0, "edge depth")
+	path := fs.String("path", "", "relative path")
+	line := fs.Int("line", 0, "line")
+	fields := fs.String("fields", "", "extra columns")
+	asJSON := fs.Bool("json", false, "print the socket object")
+	help := fs.Bool("help", false, "show flags")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, callersHelp)
+			return 0
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, callersHelp)
+		return 0
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return rootMissing(stdout)
+	}
+	name := strings.Join(fs.Args(), " ")
+	direction := "in"
+	if *out {
+		direction = "out"
+	}
+	resp, err := query.Call(root, query.Request{
+		Op: "callers", Query: name, Direction: direction, Depth: *depth, Path: *path, Line: *line,
+	})
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
+		return 1
+	}
+	return writeResp(stdout, resp, *asJSON, query.FormatCallers(resp, name, splitFields(*fields)))
+}
+
+func runMap(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "root", "tokens")
+	if code := rejectUnknown(args, stdout, "root", "tokens", "json", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("map", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	tokens := fs.Int("tokens", 0, "token budget")
+	asJSON := fs.Bool("json", false, "print the socket object")
+	help := fs.Bool("help", false, "show flags")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, mapHelp)
+			return 0
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, mapHelp)
+		return 0
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return rootMissing(stdout)
+	}
+	resp, err := query.Call(root, query.Request{Op: "map", Query: strings.Join(fs.Args(), " "), Budget: *tokens})
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
+		return 1
+	}
+	return writeResp(stdout, resp, *asJSON, query.FormatMap(resp))
+}
+
 func writeResp(stdout io.Writer, resp query.Response, asJSON bool, text string) int {
 	if asJSON {
 		enc := json.NewEncoder(stdout)
@@ -330,8 +454,20 @@ func splitFields(raw string) []string {
 const helpText = `context-engine [--root PATH]
 context-engine find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
 context-engine search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
+context-engine define NAME [--root PATH] [--fields LIST] [--json]
+context-engine callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
+context-engine map [QUERY] [--root PATH] [--tokens N] [--json]
 context-engine status [--root PATH] [--json]
 context-engine daemon --root PATH
+`
+
+const defineHelp = `context-engine define NAME [--root PATH] [--partial] [--fields LIST] [--json]
+`
+
+const callersHelp = `context-engine callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
+`
+
+const mapHelp = `context-engine map [QUERY] [--root PATH] [--tokens N] [--json]
 `
 
 const findHelp = `context-engine find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]

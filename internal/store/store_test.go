@@ -127,6 +127,34 @@ func postingIDs(view *Snapshot, gram uint32) []uint32 {
 	return nil
 }
 
+func TestEditKeepsTheCallerName(t *testing.T) {
+	s := New()
+	s.PublishFiles([]Input{
+		{Path: "a.go", Size: 1, Hash: []byte{1}},
+		{Path: "b.go", Size: 1, Hash: []byte{2}},
+	})
+	foo := Symbol{ID: 1<<32 | 1, FileID: 1, Name: "Foo", Kind: "func"}
+	bar := Symbol{ID: 2<<32 | 1, FileID: 2, Name: "Bar", Kind: "func"}
+	s.Swap(Update{Symbols: []FileSymbols{
+		{Path: "a.go", Symbols: []Symbol{foo}, Edges: []Edge{{Kind: "calls", From: foo.ID, To: bar.ID, Confidence: "extracted", Unresolved: "Bar"}}},
+		{Path: "b.go", Symbols: []Symbol{bar}},
+	}})
+	bar2 := Symbol{ID: 2<<32 | 1, FileID: 2, Name: "Bar", Kind: "func"}
+	s.Swap(Update{
+		Upserts: []Input{{Path: "b.go", Size: 2, Hash: []byte{9}}},
+		Symbols: []FileSymbols{{Path: "b.go", Symbols: []Symbol{bar2}}},
+	})
+	var kept *Edge
+	for i, edge := range s.View().Edges {
+		if edge.Kind == "calls" && edge.From == foo.ID {
+			kept = &s.View().Edges[i]
+		}
+	}
+	if kept == nil || kept.To != 0 || kept.Unresolved != "Bar" || kept.Confidence != "inferred" {
+		t.Fatalf("edge %+v", kept)
+	}
+}
+
 func TestSaveLoadRoundTrip(t *testing.T) {
 	s := New()
 	s.PublishFiles([]Input{{Path: "a.go", Size: 5, Hash: bytes.Repeat([]byte{7}, 32)}})

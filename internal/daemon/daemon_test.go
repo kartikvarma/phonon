@@ -13,6 +13,7 @@ import (
 
 	"context-engine/internal/query"
 	"context-engine/internal/store"
+	"context-engine/internal/symbols"
 )
 
 func TestFindAfterBuild(t *testing.T) {
@@ -28,10 +29,10 @@ func TestFindAfterBuild(t *testing.T) {
 	if !resp.OK {
 		t.Fatalf("%+v", resp.Error)
 	}
-	if resp.Status.Phase != "symbols" {
+	if resp.Status.Phase != "ready" {
 		t.Fatalf("phase %s", resp.Status.Phase)
 	}
-	if resp.Status.Message != "Search ready. Symbols 0/1." {
+	if resp.Status.Message != "Index ready." {
 		t.Fatalf("message %q", resp.Status.Message)
 	}
 	if len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" || resp.Hits[0].Kind != "path" {
@@ -187,10 +188,10 @@ func TestSearchFindsLiteralAndEmptyResult(t *testing.T) {
 	if !resp.OK || resp.Partial || resp.Scanned {
 		t.Fatalf("%+v %s", resp.Error, resp.Status.Message)
 	}
-	if resp.Status.Phase != "symbols" || !strings.HasPrefix(resp.Status.Message, "Search ready. Symbols") {
+	if resp.Status.Phase != "ready" || resp.Status.Message != "Index ready." {
 		t.Fatalf("%s %s", resp.Status.Phase, resp.Status.Message)
 	}
-	if len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" || resp.Hits[0].Line != 2 || resp.Hits[0].Mid != "hmac" || resp.Hits[0].Def {
+	if len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" || resp.Hits[0].Line != 2 || resp.Hits[0].Mid != "hmac" || !resp.Hits[0].Def {
 		t.Fatalf("%+v", resp.Hits)
 	}
 	empty := d.Handle(t.Context(), query.Request{Op: "search", Query: "missing"})
@@ -398,6 +399,111 @@ func shortRoot(t *testing.T) string {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	return dir
+}
+
+func TestGrammarFailureKeepsSearchAndOutlinesJava(t *testing.T) {
+	root := t.TempDir()
+	body := "public class Hello {\n    public void greet() { foo(); }\n}\n"
+	if err := os.WriteFile(filepath.Join(root, "Hello.java"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	d.cache = failJava{}
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	found := d.Handle(t.Context(), query.Request{Op: "search", Query: "foo"})
+	if !found.OK || found.Partial || len(found.Hits) != 1 {
+		t.Fatalf("%+v %s", found.Error, found.Status.Message)
+	}
+	if !strings.Contains(found.Status.Message, "java grammar unavailable; names in that language use the line outline.") {
+		t.Fatalf("message %q", found.Status.Message)
+	}
+	def := d.Handle(t.Context(), query.Request{Op: "define", Query: "Hello"})
+	if !def.OK || len(def.Symbols) != 1 || def.Symbols[0].Kind != "class" || def.Symbols[0].Path != "Hello.java" {
+		t.Fatalf("%+v", def.Symbols)
+	}
+	for _, edge := range d.store.View().Edges {
+		if edge.Kind == "calls" {
+			t.Fatalf("call edge %+v", edge)
+		}
+	}
+}
+
+func TestParserPanicDoesNotOutline(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("func Foo() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	d.cache = panicParse{}
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if d.errors == 0 {
+		t.Fatal("expected an indexer error")
+	}
+	for _, sym := range d.store.View().Symbols {
+		if sym.Name == "Foo" {
+			t.Fatalf("regex outline ran after panic: %+v", sym)
+		}
+	}
+	found := d.Handle(t.Context(), query.Request{Op: "search", Query: "Foo"})
+	if !found.OK || len(found.Hits) != 1 {
+		t.Fatalf("%+v", found)
+	}
+}
+
+func TestDefineCallersAndSymbolFind(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\nfunc Foo() {}\nfunc Bar() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	def := d.Handle(t.Context(), query.Request{Op: "define", Query: "Foo"})
+	if !def.OK || def.Partial || len(def.Symbols) != 1 || def.Symbols[0].Kind != "func" || def.Symbols[0].Line != 2 {
+		t.Fatalf("%+v partial %v", def.Symbols, def.Partial)
+	}
+	found := d.Handle(t.Context(), query.Request{Op: "find", Query: "Foo", Scope: "symbol", Limit: 10})
+	if !found.OK || len(found.Hits) != 1 || found.Hits[0].Kind != "func" || found.Hits[0].Line != 2 {
+		t.Fatalf("%+v", found.Hits)
+	}
+	d.store.Swap(store.Update{Phase: "symbols"})
+	partial := d.Handle(t.Context(), query.Request{Op: "define", Query: "Foo"})
+	if !partial.OK || !partial.Partial || len(partial.Symbols) != 1 {
+		t.Fatalf("%+v", partial)
+	}
+	deep := d.Handle(t.Context(), query.Request{Op: "callers", Query: "Foo", Depth: 3})
+	if deep.OK || deep.Error == nil || deep.Error.Code != "invalid_query" {
+		t.Fatalf("%+v", deep.Error)
+	}
+}
+
+type failJava struct{}
+
+func (failJava) Start([]string) {}
+
+func (failJava) Finish(context.Context) []string { return []string{"java"} }
+
+func (failJava) Downloading() string { return "" }
+
+func (failJava) Extract(string, []byte) (string, []symbols.Capture, error) {
+	return "regex", nil, nil
+}
+
+type panicParse struct{}
+
+func (panicParse) Start([]string) {}
+
+func (panicParse) Finish(context.Context) []string { return nil }
+
+func (panicParse) Downloading() string { return "" }
+
+func (panicParse) Extract(string, []byte) (string, []symbols.Capture, error) {
+	panic("parser")
 }
 
 func mustDaemon(t *testing.T, root string) *Daemon {
