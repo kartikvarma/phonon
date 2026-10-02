@@ -12,6 +12,18 @@ import (
 	"context-engine/internal/daemon"
 )
 
+func TestMCPHelpAndUnknownFlag(t *testing.T) {
+	var out bytes.Buffer
+	if code := Run([]string{"mcp", "--help"}, &out); code != 0 || !strings.Contains(out.String(), "context-engine mcp --root PATH") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	out.Reset()
+	code := Run([]string{"mcp", "--nope"}, &out)
+	if code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+}
+
 func TestUnknownFlag(t *testing.T) {
 	var out bytes.Buffer
 	code := Run([]string{"find", "a", "--nope"}, &out)

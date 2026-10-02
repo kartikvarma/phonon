@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"context-engine/internal/daemon"
+	"context-engine/internal/mcp"
 	"context-engine/internal/query"
 )
 
@@ -40,6 +41,8 @@ func Run(args []string, stdout io.Writer) int {
 		return runMap(args[1:], stdout)
 	case "status":
 		return runStatus(args[1:], stdout, false)
+	case "mcp":
+		return runMCP(args[1:], stdout)
 	default:
 		if strings.HasPrefix(args[0], "-") {
 			return runStatus(args, stdout, true)
@@ -47,6 +50,33 @@ func Run(args []string, stdout io.Writer) int {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_command", Message: "unknown command"}}))
 		return 2
 	}
+}
+
+func runMCP(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "root")
+	if code := rejectUnknown(args, stdout, "root", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	help := fs.Bool("help", false, "show flags")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, mcpHelp)
+		return 0
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return rootMissing(stdout)
+	}
+	if err := mcp.Serve(context.Background(), root, os.Stdin, stdout); err != nil {
+		return 1
+	}
+	return 0
 }
 
 func runDaemon(args []string, stdout io.Writer) int {
@@ -458,6 +488,7 @@ context-engine define NAME [--root PATH] [--fields LIST] [--json]
 context-engine callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
 context-engine map [QUERY] [--root PATH] [--tokens N] [--json]
 context-engine status [--root PATH] [--json]
+context-engine mcp --root PATH
 context-engine daemon --root PATH
 `
 
@@ -474,4 +505,7 @@ const findHelp = `context-engine find QUERY [--root PATH] [--scope path|symbol|b
 `
 
 const searchHelp = `context-engine search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
+`
+
+const mcpHelp = `context-engine mcp --root PATH
 `
