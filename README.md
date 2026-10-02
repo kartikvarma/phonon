@@ -13,7 +13,7 @@ The approved design is in [docs/design.md](docs/design.md). Component specs:
 
 This repository reimplements that behavior. It does not import or copy the px0 source tree.
 
-The commands that run today are `context-engine` (live status), `find`, `search`, `define`, `callers`, `map`, and `daemon`. The MCP server is a later slice.
+The commands are `context-engine` (live status), `find`, `search`, `define`, `callers`, `map`, `status`, `daemon`, and `mcp`. `context-engine mcp --root PATH` speaks MCP on stdio. Tool results are the same TOON as the CLI. The JSON-RPC envelope stays JSON. Closing the MCP process leaves the daemon running.
 
 ## Grammar packs
 
