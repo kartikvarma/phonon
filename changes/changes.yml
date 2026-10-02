@@ -54,10 +54,10 @@ slices:
         status: done
         path: changes/context-engine/t9-define-callers-map.md
   - id: mcp
-    status: proposed
+    status: review
     interfaces: [MCPServer]
     tasks:
       - id: t10
         title: Stdio MCP with TOON tool results
-        status: proposed
+        status: done
         path: changes/context-engine/t10-mcp.md
