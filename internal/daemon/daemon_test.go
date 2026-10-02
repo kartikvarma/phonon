@@ -1,9 +1,12 @@
 package daemon
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"context-engine/internal/mcp"
 	"context-engine/internal/query"
 	"context-engine/internal/store"
 	"context-engine/internal/symbols"
@@ -480,6 +484,74 @@ func TestDefineCallersAndSymbolFind(t *testing.T) {
 	if deep.OK || deep.Error == nil || deep.Error.Code != "invalid_query" {
 		t.Fatalf("%+v", deep.Error)
 	}
+}
+
+func TestMCPCallDuringSymbols(t *testing.T) {
+	root := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\nfunc Foo() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go d.Serve(ctx)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st := d.Handle(ctx, query.Request{Op: "status"})
+		if st.OK && st.Status.Phase == "ready" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("phase %s %s", st.Status.Phase, st.Status.Message)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	serverIn, clientWrite := io.Pipe()
+	clientRead, serverOut := io.Pipe()
+	go mcp.Serve(ctx, root, serverIn, serverOut)
+	resp := make(chan map[string]any, 8)
+	go func() {
+		sc := bufio.NewScanner(clientRead)
+		for sc.Scan() {
+			var msg map[string]any
+			if json.Unmarshal(sc.Bytes(), &msg) != nil {
+				continue
+			}
+			if _, ok := msg["id"]; ok {
+				resp <- msg
+			}
+		}
+	}()
+	call := func(id int, method string, params any) map[string]any {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := clientWrite.Write(append(body, '\n')); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case msg := <-resp:
+			return msg
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timeout %s", method)
+		}
+		return nil
+	}
+	call(1, "initialize", map[string]any{"protocolVersion": "2025-03-26"})
+	d.store.Swap(store.Update{Phase: "symbols"})
+	msg := call(2, "tools/call", map[string]any{"name": "status"})
+	result, _ := msg["result"].(map[string]any)
+	content, _ := result["content"].([]any)
+	if len(content) != 1 {
+		t.Fatalf("%+v", msg)
+	}
+	text, _ := content[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "message: Search ready. Symbols") {
+		t.Fatalf("%s", text)
+	}
+	clientWrite.Close()
 }
 
 type failJava struct{}
