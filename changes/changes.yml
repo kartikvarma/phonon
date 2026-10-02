@@ -2,7 +2,7 @@ version: 1
 id: context-engine
 title: Context engine
 kind: new-repo
-status: in_progress
+status: done
 pr_policy: one_slice_one_pr
 slices:
   - id: find
@@ -54,7 +54,7 @@ slices:
         status: done
         path: changes/context-engine/t9-define-callers-map.md
   - id: mcp
-    status: review
+    status: done
     interfaces: [MCPServer]
     tasks:
       - id: t10

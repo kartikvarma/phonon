@@ -5,7 +5,7 @@
 - **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`.
 - **design:** [docs/design.md](../../docs/design.md)
 
-The find, search, and symbols slices are merged into `dev`. `mcp` is in review.
+The find, search, symbols, and mcp slices are merged into `dev`.
 
 A slice is demonstrable from the CLI before the next slice exists. Commits inside a slice stay around five or six files. Tests are `go test ./...`. Tree-sitter tests that would download a grammar must use a fake downloader. `go test -tags notreesitter ./...` stays on the regex outline and does not open the network.
 
