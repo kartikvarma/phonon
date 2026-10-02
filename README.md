@@ -13,6 +13,25 @@ The approved design is in [docs/design.md](docs/design.md). Component specs:
 
 This repository reimplements that behavior. It does not import or copy the px0 source tree.
 
+## Install
+
+The program is on the `dev` branch. `main` is the design baseline and does not contain the engine.
+
+The repository is private, so GitHub will not serve this script to an anonymous `curl`. After `gh auth login`:
+
+```sh
+curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
+  https://raw.githubusercontent.com/kartikvarma/context-engine/dev/install.sh | bash
+```
+
+When the repository is public, the token header is unnecessary:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kartikvarma/context-engine/dev/install.sh | bash
+```
+
+The script clones `dev`, builds `context-engine`, and puts it in `~/.local/bin`. It needs Git and Go 1.26 or newer. A C compiler (`cc`, `gcc`, or `clang`) builds the tree-sitter path. Without one, or with `CONTEXT_ENGINE_TAGS=notreesitter`, symbols come from the line outline. `BINDIR` changes the destination. `CONTEXT_ENGINE_REF` changes the branch.
+
 The commands are `context-engine` (live status), `find`, `search`, `define`, `callers`, `map`, `status`, `daemon`, and `mcp`. `context-engine mcp --root PATH` speaks MCP on stdio. Tool results are the same TOON as the CLI. The JSON-RPC envelope stays JSON. Closing the MCP process leaves the daemon running.
 
 ## Grammar packs
