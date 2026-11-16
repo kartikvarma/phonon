@@ -2,16 +2,16 @@
 
 - **id:** t2
 - **slice:** find
-- **status:** proposed
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] File ids are dense from 1 and stay stable across an incremental update.
-- [ ] A content change is detected by SHA-256 of the raw bytes, not by mtime.
-- [ ] Readers hold an immutable snapshot pointer. `Swap` does not change a pointer already taken.
-- [ ] The disk snapshot is `encoding/gob` version `1` under `<root>/.context-engine/snapshot/`, written by atomic rename.
-- [ ] A snapshot whose version is not `1` is a miss and causes a full rebuild.
-- [ ] This task persists file records only. Postings, symbols, and edges arrive in later slices.
+- [x] File ids are dense from 1 and stay stable across an incremental update.
+- [x] A content change is detected by SHA-256 of the raw bytes, not by mtime.
+- [x] Readers hold an immutable snapshot pointer. `Swap` does not change a pointer already taken.
+- [x] The disk snapshot is `encoding/gob` version `1` under `<root>/.context-engine/snapshot/`, written by atomic rename.
+- [x] A snapshot whose version is not `1` is a miss and causes a full rebuild.
+- [x] This task persists file records only. Postings, symbols, and edges arrive in later slices.
 
 ## Interfaces this task owns
 

@@ -13,15 +13,35 @@ The approved design is in [docs/design.md](docs/design.md). Component specs:
 
 This repository reimplements that behavior. It does not import or copy the px0 source tree.
 
+## Install
+
+The program is on the `dev` branch. `main` is the design baseline and does not contain the engine.
+
+The repository is private, so GitHub will not serve this script to an anonymous `curl`. After `gh auth login`:
+
+```sh
+curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
+  https://raw.githubusercontent.com/kartikvarma/context-engine/dev/install.sh | bash
+```
+
+When the repository is public, the token header is unnecessary:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kartikvarma/context-engine/dev/install.sh | bash
+```
+
+The script clones `dev`, builds `context-engine`, and puts it in `~/.local/bin`. It needs Git and Go 1.26 or newer. A C compiler (`cc`, `gcc`, or `clang`) builds the tree-sitter path. Without one, or with `CONTEXT_ENGINE_TAGS=notreesitter`, symbols come from the line outline. `BINDIR` changes the destination. `CONTEXT_ENGINE_REF` changes the branch.
+
+The commands are `context-engine` (live status), `find`, `search`, `define`, `callers`, `map`, `status`, `daemon`, and `mcp`. `context-engine mcp --root PATH` speaks MCP on stdio. Tool results are the same TOON as the CLI. The JSON-RPC envelope stays JSON. Closing the MCP process leaves the daemon running.
+
 ## Grammar packs
 
-Symbol extraction loads native tree-sitter parsers. Those parsers are not all compiled into the binary. The first time a worktree contains a language, the daemon downloads that language's parser from a pinned release of [tree-sitter-language-pack](https://docs.tree-sitter-language-pack.xberg.io/) and saves it under the user cache directory (`context-engine/grammars/`). Later sessions and other worktrees open the cached file and do not download it again.
-
-What that means when you run it:
+Symbol extraction loads native tree-sitter parsers. Those parsers are not compiled into the binary. The daemon is pinned to [tree-sitter-language-pack](https://docs.tree-sitter-language-pack.xberg.io/) 1.20.0. The first time a worktree contains a language, it downloads that language's parser and saves it under the user cache directory at `context-engine/grammars/1.20.0/`. Later sessions and other worktrees open the cached file and do not download it again. The pack keeps the libraries in a versioned subdirectory of that folder.
 
 - The first index of a new language needs network access. Text search and file-name search do not wait on that download.
 - The downloaded files are native code. The daemon loads them into the indexing process. Treat the cache like a compiler toolchain, and do not point it at an untrusted mirror.
-- Offline, or if a download fails, search still works. Names in that language fall back to a line-level outline until the parser is in the cache.
+- Offline, or if a download fails, search still works. The status line says that language's grammar is unavailable, and names in that language come from a line-level outline until a later index finds the parser.
 - A build with `-tags notreesitter` never downloads or loads a parser. Symbols then come only from the line outline.
+- A parser panic, or a file the parser cannot parse, does not fall back to that outline.
 
-While an index is incomplete, the CLI and each MCP tool result include a `message` line in [TOON](https://toonformat.dev/) (for example `Search ready. Symbols 120/5000. Downloading nix grammar.`). The MCP server also emits that line as a log notification for hosts that show server logs. `--json` prints the raw socket object for scripts.
+While an index is incomplete, every command includes a `message` line in [TOON](https://toonformat.dev/) (for example `Search ready. Symbols 120/5000. Downloading nix grammar.`). `--json` prints the raw socket object for scripts.

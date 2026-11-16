@@ -1,0 +1,589 @@
+package daemon
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"context-engine/internal/mcp"
+	"context-engine/internal/query"
+	"context-engine/internal/store"
+	"context-engine/internal/symbols"
+)
+
+func TestFindAfterBuild(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	resp := d.Handle(t.Context(), query.Request{Op: "find", Query: "alpha", Limit: 10})
+	if !resp.OK {
+		t.Fatalf("%+v", resp.Error)
+	}
+	if resp.Status.Phase != "ready" {
+		t.Fatalf("phase %s", resp.Status.Phase)
+	}
+	if resp.Status.Message != "Index ready." {
+		t.Fatalf("message %q", resp.Status.Message)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" || resp.Hits[0].Kind != "path" {
+		t.Fatalf("%+v", resp.Hits)
+	}
+}
+
+func TestFindBeforeBuildIsNotReady(t *testing.T) {
+	d := mustDaemon(t, t.TempDir())
+	d.wait = 20 * time.Millisecond
+	resp := d.Handle(context.Background(), query.Request{Op: "find", Query: "a", Limit: 10})
+	if resp.OK || resp.Error == nil || resp.Error.Code != "not_ready" {
+		t.Fatalf("%+v", resp.Error)
+	}
+}
+
+func TestDotDotPathDoesNotLeaveRoot(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(filepath.Dir(root), "secret.txt")
+	if err := os.WriteFile(outside, []byte("nope"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(outside) })
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	resp := d.Handle(t.Context(), query.Request{Op: "find", Query: "secret", Path: "../secret.txt", Limit: 10})
+	if resp.OK || resp.Error == nil || resp.Error.Code != "invalid_query" {
+		t.Fatalf("%+v", resp)
+	}
+	for _, hit := range resp.Hits {
+		if hit.Path == "../secret.txt" || hit.Path == "secret.txt" {
+			t.Fatalf("escaped hit %+v", hit)
+		}
+	}
+}
+
+func TestConcurrentFindDuringSwap(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			resp := d.Handle(context.Background(), query.Request{Op: "find", Query: "a", Limit: 10})
+			if !resp.OK {
+				t.Errorf("find: %+v", resp.Error)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			d.apply(store.Update{Upserts: []store.Input{{Path: "a.go", Size: int64(i + 1), Hash: []byte{byte(i)}}}})
+		}
+	}()
+	wg.Wait()
+}
+
+func TestSocketModeAndRoundTrip(t *testing.T) {
+	root := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- Serve(ctx, root) }()
+	sock := filepath.Join(root, ".context-engine", "daemon.sock")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(sock); err == nil {
+			break
+		}
+		select {
+		case err := <-errc:
+			t.Fatalf("daemon exited before the socket appeared: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("socket did not appear")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	info, err := os.Stat(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("socket mode %o", info.Mode().Perm())
+	}
+	resp, err := query.Call(root, query.Request{Op: "find", Query: "alpha", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.OK || len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" {
+		t.Fatalf("%+v", resp)
+	}
+	cancel()
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not stop")
+	}
+}
+
+func TestWatchPicksUpNewFile(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(root, "beta.go"), []byte("package beta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		resp := d.Handle(context.Background(), query.Request{Op: "find", Query: "beta", Limit: 10})
+		if resp.OK && len(resp.Hits) == 1 && resp.Hits[0].Path == "beta.go" {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatal("watch did not list beta.go")
+}
+
+func TestSearchFindsLiteralAndEmptyResult(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nvar hmac = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	resp := d.Handle(t.Context(), query.Request{Op: "search", Query: "hmac"})
+	if !resp.OK || resp.Partial || resp.Scanned {
+		t.Fatalf("%+v %s", resp.Error, resp.Status.Message)
+	}
+	if resp.Status.Phase != "ready" || resp.Status.Message != "Index ready." {
+		t.Fatalf("%s %s", resp.Status.Phase, resp.Status.Message)
+	}
+	if len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" || resp.Hits[0].Line != 2 || resp.Hits[0].Mid != "hmac" || !resp.Hits[0].Def {
+		t.Fatalf("%+v", resp.Hits)
+	}
+	empty := d.Handle(t.Context(), query.Request{Op: "search", Query: "missing"})
+	if !empty.OK || len(empty.Hits) != 0 {
+		t.Fatalf("%+v", empty)
+	}
+}
+
+func TestSearchCancelledBeforeFileList(t *testing.T) {
+	d := mustDaemon(t, t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resp := d.Handle(ctx, query.Request{Op: "search", Query: "a"})
+	if resp.OK || resp.Error == nil || resp.Error.Code != "cancelled" {
+		t.Fatalf("%+v", resp.Error)
+	}
+}
+
+func TestSecondBuildReusesUnchangedFile(t *testing.T) {
+	root := t.TempDir()
+	keep := filepath.Join(root, "a.go")
+	edit := filepath.Join(root, "b.go")
+	if err := os.WriteFile(keep, []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(edit, []byte("package b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first := mustDaemon(t, root)
+	if err := first.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := fileByPath(t, first.store.View(), "a.go")
+	if err := os.Chmod(keep, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(keep, 0o644) })
+	if f, err := os.Open(keep); err == nil {
+		f.Close()
+		t.Skip("mode 0 file is still readable")
+	}
+	nextBody := []byte("package b\n\n")
+	if err := os.WriteFile(edit, nextBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second := mustDaemon(t, root)
+	if err := second.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if second.errors != 0 {
+		t.Fatalf("errors = %d", second.errors)
+	}
+	kept := fileByPath(t, second.store.View(), "a.go")
+	if kept.ID != before.ID || !bytes.Equal(kept.Hash, before.Hash) {
+		t.Fatalf("unchanged file id=%d hash=%x, was id=%d hash=%x", kept.ID, kept.Hash, before.ID, before.Hash)
+	}
+	changed := fileByPath(t, second.store.View(), "b.go")
+	sum := sha256.Sum256(nextBody)
+	if changed.ID != fileByPath(t, first.store.View(), "b.go").ID || !bytes.Equal(changed.Hash, sum[:]) {
+		t.Fatalf("changed file id=%d hash=%x", changed.ID, changed.Hash)
+	}
+}
+
+func TestBadSnapshotIsRebuilt(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap := filepath.Join(root, ".context-engine", "snapshot")
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "manifest.gob"), []byte("garbage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	resp := d.Handle(t.Context(), query.Request{Op: "find", Query: "alpha", Limit: 10})
+	if !resp.OK || len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" {
+		t.Fatalf("%+v", resp)
+	}
+	loaded := store.New()
+	if !loaded.Load(snap) {
+		t.Fatal("rebuilt snapshot did not load")
+	}
+	if got := loaded.View().Files; len(got) != 1 || got[0].Path != "alpha.go" {
+		t.Fatalf("%+v", loaded.View().Files)
+	}
+}
+
+func TestServeRefusesSymlinkedStateDir(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Chmod(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(outside, "marker")
+	if err := os.WriteFile(marker, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, ".context-engine")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Serve(t.Context(), root); err == nil {
+		t.Fatal("symlink state dir was accepted")
+	}
+	info, err := os.Lstat(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("outside mode %o", info.Mode().Perm())
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "daemon.sock")); !os.IsNotExist(err) {
+		t.Fatal("socket was created outside the root")
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "daemon.pid")); !os.IsNotExist(err) {
+		t.Fatal("pid was written outside the root")
+	}
+	body, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "keep" {
+		t.Fatalf("marker %q", body)
+	}
+}
+
+func TestPidSymlinkIsNotFollowed(t *testing.T) {
+	root := shortRoot(t)
+	if err := os.Mkdir(filepath.Join(root, ".context-engine"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(root, "victim.txt")
+	const secret = "SECRET-DATA-DO-NOT-LOSE"
+	if err := os.WriteFile(victim, []byte(secret), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(root, ".context-engine", "daemon.pid")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- Serve(ctx, root) }()
+	sock := filepath.Join(root, ".context-engine", "daemon.sock")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(sock); err == nil {
+			break
+		}
+		select {
+		case err := <-errc:
+			t.Fatalf("daemon exited before the socket appeared: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("socket did not appear")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	body, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != secret {
+		t.Fatalf("victim changed to %q", body)
+	}
+	pidInfo, err := os.Lstat(filepath.Join(root, ".context-engine", "daemon.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pidInfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("pid file is still a symlink")
+	}
+	cancel()
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not stop")
+	}
+}
+
+func fileByPath(t *testing.T, view *store.Snapshot, path string) store.FileRecord {
+	t.Helper()
+	for _, rec := range view.Files {
+		if rec.Path == path {
+			return rec
+		}
+	}
+	t.Fatalf("missing %s", path)
+	return store.FileRecord{}
+}
+
+func shortRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "ce")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func TestGrammarFailureKeepsSearchAndOutlinesJava(t *testing.T) {
+	root := t.TempDir()
+	body := "public class Hello {\n    public void greet() { foo(); }\n}\n"
+	if err := os.WriteFile(filepath.Join(root, "Hello.java"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	d.cache = failJava{}
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	found := d.Handle(t.Context(), query.Request{Op: "search", Query: "foo"})
+	if !found.OK || found.Partial || len(found.Hits) != 1 {
+		t.Fatalf("%+v %s", found.Error, found.Status.Message)
+	}
+	if !strings.Contains(found.Status.Message, "java grammar unavailable; names in that language use the line outline.") {
+		t.Fatalf("message %q", found.Status.Message)
+	}
+	def := d.Handle(t.Context(), query.Request{Op: "define", Query: "Hello"})
+	if !def.OK || len(def.Symbols) != 1 || def.Symbols[0].Kind != "class" || def.Symbols[0].Path != "Hello.java" {
+		t.Fatalf("%+v", def.Symbols)
+	}
+	for _, edge := range d.store.View().Edges {
+		if edge.Kind == "calls" {
+			t.Fatalf("call edge %+v", edge)
+		}
+	}
+}
+
+func TestParserPanicDoesNotOutline(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("func Foo() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	d.cache = panicParse{}
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if d.errors == 0 {
+		t.Fatal("expected an indexer error")
+	}
+	for _, sym := range d.store.View().Symbols {
+		if sym.Name == "Foo" {
+			t.Fatalf("regex outline ran after panic: %+v", sym)
+		}
+	}
+	found := d.Handle(t.Context(), query.Request{Op: "search", Query: "Foo"})
+	if !found.OK || len(found.Hits) != 1 {
+		t.Fatalf("%+v", found)
+	}
+}
+
+func TestDefineCallersAndSymbolFind(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\nfunc Foo() {}\nfunc Bar() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	def := d.Handle(t.Context(), query.Request{Op: "define", Query: "Foo"})
+	if !def.OK || def.Partial || len(def.Symbols) != 1 || def.Symbols[0].Kind != "func" || def.Symbols[0].Line != 2 {
+		t.Fatalf("%+v partial %v", def.Symbols, def.Partial)
+	}
+	found := d.Handle(t.Context(), query.Request{Op: "find", Query: "Foo", Scope: "symbol", Limit: 10})
+	if !found.OK || len(found.Hits) != 1 || found.Hits[0].Kind != "func" || found.Hits[0].Line != 2 {
+		t.Fatalf("%+v", found.Hits)
+	}
+	d.store.Swap(store.Update{Phase: "symbols"})
+	partial := d.Handle(t.Context(), query.Request{Op: "define", Query: "Foo"})
+	if !partial.OK || !partial.Partial || len(partial.Symbols) != 1 {
+		t.Fatalf("%+v", partial)
+	}
+	deep := d.Handle(t.Context(), query.Request{Op: "callers", Query: "Foo", Depth: 3})
+	if deep.OK || deep.Error == nil || deep.Error.Code != "invalid_query" {
+		t.Fatalf("%+v", deep.Error)
+	}
+}
+
+func TestMCPCallDuringSymbols(t *testing.T) {
+	root := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\nfunc Foo() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go d.Serve(ctx)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st := d.Handle(ctx, query.Request{Op: "status"})
+		if st.OK && st.Status.Phase == "ready" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("phase %s %s", st.Status.Phase, st.Status.Message)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	serverIn, clientWrite := io.Pipe()
+	clientRead, serverOut := io.Pipe()
+	go mcp.Serve(ctx, root, serverIn, serverOut)
+	resp := make(chan map[string]any, 8)
+	go func() {
+		sc := bufio.NewScanner(clientRead)
+		for sc.Scan() {
+			var msg map[string]any
+			if json.Unmarshal(sc.Bytes(), &msg) != nil {
+				continue
+			}
+			if _, ok := msg["id"]; ok {
+				resp <- msg
+			}
+		}
+	}()
+	call := func(id int, method string, params any) map[string]any {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := clientWrite.Write(append(body, '\n')); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case msg := <-resp:
+			return msg
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timeout %s", method)
+		}
+		return nil
+	}
+	call(1, "initialize", map[string]any{"protocolVersion": "2025-03-26"})
+	d.store.Swap(store.Update{Phase: "symbols"})
+	msg := call(2, "tools/call", map[string]any{"name": "status"})
+	result, _ := msg["result"].(map[string]any)
+	content, _ := result["content"].([]any)
+	if len(content) != 1 {
+		t.Fatalf("%+v", msg)
+	}
+	text, _ := content[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "message: Search ready. Symbols") {
+		t.Fatalf("%s", text)
+	}
+	clientWrite.Close()
+}
+
+type failJava struct{}
+
+func (failJava) Start([]string) {}
+
+func (failJava) Finish(context.Context) []string { return []string{"java"} }
+
+func (failJava) Downloading() string { return "" }
+
+func (failJava) Extract(string, []byte) (string, []symbols.Capture, error) {
+	return "regex", nil, nil
+}
+
+type panicParse struct{}
+
+func (panicParse) Start([]string) {}
+
+func (panicParse) Finish(context.Context) []string { return nil }
+
+func (panicParse) Downloading() string { return "" }
+
+func (panicParse) Extract(string, []byte) (string, []symbols.Capture, error) {
+	panic("parser")
+}
+
+func mustDaemon(t *testing.T, root string) *Daemon {
+	t.Helper()
+	d, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.bg.Wait() })
+	return d
+}

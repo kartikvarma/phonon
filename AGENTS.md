@@ -9,7 +9,7 @@ go test ./...
 go build -o context-engine ./cmd/context-engine
 ```
 
-Symbol extraction loads tree-sitter parsers through cgo. Parsers are downloaded into the user cache on first use of a language. Tests must not hit the network. The regex-only path is selected with `-tags notreesitter`:
+Symbol extraction loads tree-sitter parsers through cgo and downloads a parser into the user cache the first time a language appears. The pinned pack is tree-sitter-language-pack 1.20.0. Tests must not hit the network. The regex-only path is selected with `-tags notreesitter`:
 
 ```sh
 go test -tags notreesitter ./...

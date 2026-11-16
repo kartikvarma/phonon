@@ -2,17 +2,17 @@
 
 - **id:** t4
 - **slice:** find
-- **status:** proposed
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] One daemon serves one absolute root. The socket is `<root>/.context-engine/daemon.sock`, mode `0600`, with no TCP listener.
-- [ ] `find` waits until the file list is published, up to 30 seconds, then returns `not_ready`.
-- [ ] No-argument `context-engine` prints live status in TOON and spawns the daemon when the socket is absent.
-- [ ] `context-engine find` prints TOON on stdout with `phase`, `message`, `partial`, and default columns `path`, `kind`, `line`.
-- [ ] `--json` prints the socket object. An unknown flag exits 2 with `error: unknown_flag` on stdout. A `..` path returns `invalid_query` and does not read outside the root.
-- [ ] Two concurrent finds during a swap pass the race detector.
-- [ ] The phase set published here is the file-list portion. Search and symbol waits are implemented in their own slices.
+- [x] One daemon serves one absolute root. The socket is `<root>/.context-engine/daemon.sock`, mode `0600`, with no TCP listener.
+- [x] `find` waits until the file list is published, up to 30 seconds, then returns `not_ready`.
+- [x] No-argument `context-engine` prints live status in TOON and spawns the daemon when the socket is absent.
+- [x] `context-engine find` prints TOON on stdout with `phase`, `message`, `partial`, and default columns `path`, `kind`, `line`.
+- [x] `--json` prints the socket object. An unknown flag exits 2 with `error: unknown_flag` on stdout. A `..` path returns `invalid_query` and does not read outside the root.
+- [x] Two concurrent finds during a swap pass the race detector.
+- [x] The phase set published here is the file-list portion. Search and symbol waits are implemented in their own slices.
 
 ## Interfaces this task owns
 

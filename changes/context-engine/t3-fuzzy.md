@@ -2,15 +2,15 @@
 
 - **id:** t3
 - **slice:** find
-- **status:** proposed
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] Ranking is a subsequence score with two alignments: earliest-end backward pack and latest-start forward pack. The higher score wins.
-- [ ] A space splits AND terms. Terms are not concatenated.
-- [ ] Case folding is ASCII in place and keeps the string length.
-- [ ] Default limit is 50 and the cap is 200. An empty query returns the first `limit` paths in order.
-- [ ] Parallel scoring starts at 4096 candidates or more. The hit allocation stays bounded.
+- [x] Ranking is a subsequence score with two alignments: earliest-end backward pack and latest-start forward pack. The higher score wins.
+- [x] A space splits AND terms. Terms are not concatenated.
+- [x] Case folding is ASCII in place and keeps the string length.
+- [x] Default limit is 50 and the cap is 200. An empty query returns the first `limit` paths in order.
+- [x] Parallel scoring starts at 4096 candidates or more. The hit allocation stays bounded.
 
 ## Interfaces this task owns
 

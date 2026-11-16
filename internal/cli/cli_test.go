@@ -1,0 +1,200 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"context-engine/internal/daemon"
+)
+
+func TestMCPHelpAndUnknownFlag(t *testing.T) {
+	var out bytes.Buffer
+	if code := Run([]string{"mcp", "--help"}, &out); code != 0 || !strings.Contains(out.String(), "context-engine mcp --root PATH") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	out.Reset()
+	code := Run([]string{"mcp", "--nope"}, &out)
+	if code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+}
+
+func TestUnknownFlag(t *testing.T) {
+	var out bytes.Buffer
+	code := Run([]string{"find", "a", "--nope"}, &out)
+	if code != 2 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "error: unknown_flag") || !strings.Contains(out.String(), "ok: false") {
+		t.Fatalf("%s", out.String())
+	}
+}
+
+func TestFindTOONAndJSON(t *testing.T) {
+	root := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go daemon.Serve(ctx, root)
+	waitSocket(t, root)
+
+	var out bytes.Buffer
+	var code int
+	var text string
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		out.Reset()
+		code = Run([]string{"find", "alpha", "--root", root}, &out)
+		text = out.String()
+		if code == 0 && strings.Contains(text, "Index ready.") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("exit %d\n%s", code, text)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, want := range []string{"phase: ready", "message: Index ready.", "partial: false", "hits[1]{path,kind,line}:", "  alpha.go,path,0"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in\n%s", want, text)
+		}
+	}
+
+	out.Reset()
+	code = Run([]string{"find", "alpha", "--root", root, "--json"}, &out)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), `"ok":true`) || !strings.Contains(out.String(), `"path":"alpha.go"`) {
+		t.Fatalf("%s", out.String())
+	}
+
+	out.Reset()
+	code = Run([]string{"--root", root}, &out)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "phase: ready") || !strings.Contains(out.String(), "description: Index one worktree") {
+		t.Fatalf("%s", out.String())
+	}
+}
+
+func TestSearchTOONEmptyAndFull(t *testing.T) {
+	root := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nvar hmac = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go daemon.Serve(ctx, root)
+	waitSocket(t, root)
+
+	var out bytes.Buffer
+	deadline := time.Now().Add(2 * time.Second)
+	var text string
+	for {
+		out.Reset()
+		code := Run([]string{"search", "hmac", "--root", root}, &out)
+		text = out.String()
+		if code == 0 && strings.Contains(text, "Index ready.") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("exit %d\n%s", code, text)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, want := range []string{"hits[1]{path,line,def,mid}:", "  alpha.go,2,true,hmac", "partial: false", "scanned: false"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in\n%s", want, text)
+		}
+	}
+	out.Reset()
+	code := Run([]string{"search", "nope", "--root", root}, &out)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "count: 0") || !strings.Contains(out.String(), "hits[0]:") {
+		t.Fatalf("%s", out.String())
+	}
+	out.Reset()
+	code = Run([]string{"search", "hmac", "--root", root, "--full"}, &out)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "hits[1]{path,line,def,mid,pre,post,symbol}:") {
+		t.Fatalf("%s", out.String())
+	}
+	out.Reset()
+	code = Run([]string{"search", "hmac", "--nope"}, &out)
+	if code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+}
+
+func TestDefineTOON(t *testing.T) {
+	root := shortRoot(t)
+	body := "package a\nfunc Foo() {}\nfunc Bar() {}\n"
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go daemon.Serve(ctx, root)
+	waitSocket(t, root)
+	var out bytes.Buffer
+	var text string
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		out.Reset()
+		code := Run([]string{"define", "Foo", "--partial", "--root", root}, &out)
+		text = out.String()
+		if code == 0 && strings.Contains(text, "Index ready.") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("exit %d\n%s", code, text)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, want := range []string{"symbols[1]{path,line,kind,sig}:", "  a.go,2,func,func Foo() {}", "Run `context-engine callers Foo`"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in\n%s", want, text)
+		}
+	}
+	out.Reset()
+	code := Run([]string{"callers", "Foo", "--nope"}, &out)
+	if code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+}
+
+func shortRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "ce")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func waitSocket(t *testing.T, root string) {
+	t.Helper()
+	sock := filepath.Join(root, ".context-engine", "daemon.sock")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sock); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("socket did not appear")
+}
