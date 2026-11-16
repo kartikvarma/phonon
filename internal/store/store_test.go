@@ -2,8 +2,11 @@ package store
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -119,12 +122,7 @@ func TestPostingsRoundTripAndReplaceOnEdit(t *testing.T) {
 }
 
 func postingIDs(view *Snapshot, gram uint32) []uint32 {
-	for _, post := range view.Postings {
-		if post.Trigram == gram {
-			return post.FileIDs
-		}
-	}
-	return nil
+	return view.PostingIDs(gram)
 }
 
 func TestEditKeepsTheCallerName(t *testing.T) {
@@ -228,4 +226,215 @@ func TestConcurrentViewDuringSwap(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func BenchmarkSwapColdPostings(b *testing.B) {
+	const numFiles = 10000
+	inputs := make([]Input, numFiles)
+	grams := make([]FileGrams, numFiles)
+	for i := 0; i < numFiles; i++ {
+		p := fmt.Sprintf("pkg/sub%02d/file%04d.go", i%20, i)
+		inputs[i] = Input{Path: p, Size: 100, Hash: []byte{1}}
+		g := make([]uint32, 64)
+		for j := 0; j < 64; j++ {
+			g[j] = uint32((i*7 + j*31) % 4096)
+		}
+		grams[i] = FileGrams{Path: p, Grams: g}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		s := New()
+		s.PublishFiles(inputs)
+		b.StartTimer()
+		s.Swap(Update{Grams: grams, Phase: "symbols"})
+	}
+}
+
+func TestMmapOverlayEquivalenceAndCompaction(t *testing.T) {
+	const numFiles = 12
+	inputs := make([]Input, numFiles)
+	grams := make([]FileGrams, numFiles-1)
+	for i := 0; i < numFiles; i++ {
+		p := fmt.Sprintf("pkg/file%02d.go", i)
+		var hash []byte
+		if i < numFiles-1 {
+			hash = bytes.Repeat([]byte{byte(i + 1)}, 32)
+		}
+		inputs[i] = Input{Path: p, Size: int64(100 + i), Mtime: int64(1000 + i), Hash: hash}
+		if i < numFiles-1 {
+			// Generate > 4096 distinct trigrams across the base files plus shared trigrams 1, 2, 3.
+			g := make([]uint32, 0, 503)
+			g = append(g, 1)
+			if i%2 == 0 {
+				g = append(g, 2)
+			}
+			if i == 0 || i == 1 {
+				g = append(g, 3)
+			}
+			for j := 0; j < 500; j++ {
+				g = append(g, uint32(100+i*500+j))
+			}
+			grams[i] = FileGrams{Path: p, Grams: g}
+		}
+	}
+	s := New()
+	s.PublishFiles(inputs)
+	sym0 := Symbol{ID: 1<<32 | 1, FileID: 1, Name: "Foo", Kind: "func", StartLine: 3, EndLine: 5, Sig: "func Foo()", SpanKnown: true}
+	s.Swap(Update{
+		Grams:   grams,
+		Symbols: []FileSymbols{{Path: "pkg/file00.go", Symbols: []Symbol{sym0}, Edges: []Edge{{Kind: "calls", From: sym0.ID, Confidence: "inferred", Unresolved: "Bar"}}}},
+		Phase:   "ready",
+	})
+
+	dir := filepath.Join(t.TempDir(), "snapshot")
+	if err := s.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	loaded := New()
+	t.Cleanup(func() { _ = loaded.Close() })
+	if !loaded.Load(dir) {
+		t.Fatal("load mmap snapshot failed")
+	}
+
+	view := loaded.View()
+	if view.base == nil || len(view.Postings) != 0 {
+		t.Fatalf("expected unmaterialized mmap snapshot, got base=%v len(Postings)=%d", view.base != nil, len(view.Postings))
+	}
+	if len(view.Files) != numFiles || view.Files[numFiles-1].Hash != nil || view.Files[0].Mtime != 1000 {
+		t.Fatalf("files mismatch: %+v", view.Files[numFiles-1])
+	}
+	if len(view.Symbols) != 1 || !view.Symbols[0].SpanKnown || len(view.Edges) != 1 || view.Edges[0].Unresolved != "Bar" {
+		t.Fatalf("symbols/edges mismatch: %+v %+v", view.Symbols, view.Edges)
+	}
+	if got := view.PostingIDs(3); !slices.Equal(got, []uint32{1, 2}) {
+		t.Fatalf("base posting 3 = %v, want [1 2]", got)
+	}
+	if got := view.PostingIDs(100 + 500 + 7); !slices.Equal(got, []uint32{2}) {
+		t.Fatalf("unique posting = %v, want [2]", got)
+	}
+
+	// Incremental watch update on top of mmap snapshot:
+	// - delete pkg/file01.go (ID 2)
+	// - edit pkg/file00.go (ID 1) replacing its trigrams with [2, 99999]
+	// - add pkg/new.go (ID numFiles+1) with trigrams [1, 99999]
+	before := loaded.View()
+	editUp := []Input{
+		{Path: "pkg/file00.go", Size: 222, Mtime: 2000, Hash: bytes.Repeat([]byte{99}, 32)},
+		{Path: "pkg/new.go", Size: 50, Mtime: 2001, Hash: bytes.Repeat([]byte{88}, 32)},
+	}
+	editGrams := []FileGrams{
+		{Path: "pkg/file00.go", Grams: []uint32{2, 99999}},
+		{Path: "pkg/new.go", Grams: []uint32{1, 99999}},
+	}
+	loaded.Swap(Update{
+		Upserts: editUp,
+		Deleted: []uint32{2},
+		Grams:   editGrams,
+	})
+
+	// Previous snapshot stays isolated.
+	if got := before.PostingIDs(3); !slices.Equal(got, []uint32{1, 2}) {
+		t.Fatalf("before mutated: %v", got)
+	}
+
+	after := loaded.View()
+	if got := after.PostingIDs(3); len(got) != 0 {
+		t.Fatalf("deleted+edited gram 3 still has %v", got)
+	}
+	if got := after.PostingIDs(100 + 500 + 7); len(got) != 0 {
+		t.Fatalf("deleted file01 gram still has %v", got)
+	}
+	if got := after.PostingIDs(99999); !slices.Equal(got, []uint32{1, numFiles + 1}) {
+		t.Fatalf("new gram 99999 = %v, want [1 %d]", got, numFiles+1)
+	}
+	if got := after.PostingIDs(1); slices.Contains(got, 1) || slices.Contains(got, 2) || !slices.Contains(got, numFiles+1) {
+		t.Fatalf("gram 1 after overlay = %v", got)
+	}
+	if got := after.PostingIDs(2); !slices.Contains(got, 1) {
+		t.Fatalf("gram 2 should retain edited file 1: %v", got)
+	}
+
+	// Compact via Save and verify persistence into fresh Store.
+	if err := loaded.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	compacted := loaded.View()
+	if compacted.deleted != nil || compacted.delta != nil || compacted.base == nil {
+		t.Fatalf("expected compacted base after Save, got deleted=%v delta=%d base=%v", compacted.deleted != nil, len(compacted.delta), compacted.base != nil)
+	}
+	reloaded := New()
+	t.Cleanup(func() { _ = reloaded.Close() })
+	if !reloaded.Load(dir) {
+		t.Fatal("reload compacted snapshot failed")
+	}
+	for _, g := range []uint32{1, 2, 3, 100 + 500 + 7, 99999, 100 + 2*500 + 3} {
+		if !slices.Equal(after.PostingIDs(g), reloaded.View().PostingIDs(g)) {
+			t.Fatalf("gram %d mismatch after compact: overlay=%v reloaded=%v", g, after.PostingIDs(g), reloaded.View().PostingIDs(g))
+		}
+	}
+}
+
+func TestMmapRejectsCorruptBinaryHeader(t *testing.T) {
+	s := New()
+	s.PublishFiles([]Input{{Path: "a.go", Size: 5, Hash: bytes.Repeat([]byte{7}, 32)}})
+	dir := filepath.Join(t.TempDir(), "snapshot")
+	if err := s.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	payloadPath := filepath.Join(dir, payloadName)
+	raw, err := os.ReadFile(payloadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[0] = 'X' // break magic, then re-sign manifest to test binary validator directly
+	if err := os.WriteFile(payloadPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	if err := writeManifest(dir, diskManifest{Version: snapshotVersion, PayloadSHA256: sum[:], Phase: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if New().Load(dir) {
+		t.Fatal("corrupted magic must fail validation")
+	}
+}
+
+func BenchmarkIncrementalWatchSwap(b *testing.B) {
+	const numFiles = 50000
+	inputs := make([]Input, numFiles)
+	grams := make([]FileGrams, numFiles)
+	for i := 0; i < numFiles; i++ {
+		p := fmt.Sprintf("pkg/sub%03d/file%05d.go", i%200, i)
+		inputs[i] = Input{Path: p, Size: 100, Mtime: int64(i + 1), Hash: []byte{1}}
+		g := make([]uint32, 32)
+		for j := 0; j < 32; j++ {
+			g[j] = uint32((i*7+j*31)%32768 + 1)
+		}
+		grams[i] = FileGrams{Path: p, Grams: g}
+	}
+	s := New()
+	s.PublishFiles(inputs)
+	s.Swap(Update{Grams: grams, Phase: "ready"})
+	dir := filepath.Join(b.TempDir(), "snapshot")
+	if err := s.Save(dir); err != nil {
+		b.Fatal(err)
+	}
+	loaded := New()
+	b.Cleanup(func() { _ = loaded.Close() })
+	if !loaded.Load(dir) {
+		b.Fatal("load failed")
+	}
+	editGrams := make([]uint32, 32)
+	for j := 0; j < 32; j++ {
+		editGrams[j] = uint32(50000 + j)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		loaded.Swap(Update{
+			Upserts: []Input{{Path: "pkg/sub000/file00000.go", Size: int64(200 + i), Mtime: int64(100000 + i), Hash: []byte{byte(i)}}},
+			Grams:   []FileGrams{{Path: "pkg/sub000/file00000.go", Grams: editGrams}},
+		})
+	}
 }

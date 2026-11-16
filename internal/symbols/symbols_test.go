@@ -123,6 +123,10 @@ func TestMapTinyBudgetPrefersTheNamedFile(t *testing.T) {
 	if used > 4 {
 		t.Fatalf("tokens %d", used)
 	}
+	gotLines, gotSyms := MapSymbols(view, "Widget", 4)
+	if len(gotLines) != 1 || gotLines[0] != "func Widget()" || len(gotSyms) != 1 || gotSyms[0].FileID != 2 || gotSyms[0].StartLine != 1 {
+		t.Fatalf("MapSymbols %q %+v", gotLines, gotSyms)
+	}
 }
 
 func TestCallersDepthDoesNotReturnToTheStart(t *testing.T) {

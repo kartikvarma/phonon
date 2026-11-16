@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -30,9 +31,10 @@ type Pack struct {
 }
 
 type langParser struct {
-	language *tree_sitter.Language
-	query    *tree_sitter.Query
-	hasTags  bool
+	language     *tree_sitter.Language
+	query        *tree_sitter.Query
+	captureNames []string
+	hasTags      bool
 }
 
 func newPack() Cache {
@@ -189,6 +191,7 @@ func (p *Pack) loadOne(name string) {
 			return
 		}
 		lp.query = query
+		lp.captureNames = query.CaptureNames()
 		lp.hasTags = true
 	}
 	p.mu.Lock()
@@ -239,9 +242,63 @@ func (e parseError) Error() string { return e.msg }
 
 var errPanic = parseError{msg: "parser panic"}
 
+var (
+	poolCap    = max(1, runtime.GOMAXPROCS(0))
+	parserPool = make(chan *tree_sitter.Parser, poolCap)
+	cursorPool = make(chan *tree_sitter.QueryCursor, poolCap)
+)
+
+func acquireParser() *tree_sitter.Parser {
+	select {
+	case p := <-parserPool:
+		return p
+	default:
+		return tree_sitter.NewParser()
+	}
+}
+
+func releaseParser(p *tree_sitter.Parser) {
+	select {
+	case parserPool <- p:
+	default:
+		p.Close()
+	}
+}
+
+func acquireCursor() *tree_sitter.QueryCursor {
+	select {
+	case c := <-cursorPool:
+		return c
+	default:
+		return tree_sitter.NewQueryCursor()
+	}
+}
+
+func releaseCursor(c *tree_sitter.QueryCursor) {
+	select {
+	case cursorPool <- c:
+	default:
+		c.Close()
+	}
+}
+
 func runTags(lp *langParser, src []byte) (string, []symbols.Capture, error) {
-	parser := tree_sitter.NewParser()
-	defer parser.Close()
+	parser := acquireParser()
+	completed := false
+	defer func() {
+		if !completed {
+			parser.Close()
+			return
+		}
+		parser.Reset()
+		releaseParser(parser)
+	}()
+	kind, caps, err := runTagsWithParser(parser, lp, src)
+	completed = true
+	return kind, caps, err
+}
+
+func runTagsWithParser(parser *tree_sitter.Parser, lp *langParser, src []byte) (string, []symbols.Capture, error) {
 	parser.SetTimeoutMicros(1_000_000)
 	if err := parser.SetLanguage(lp.language); err != nil {
 		return "failed", nil, err
@@ -258,10 +315,17 @@ func runTags(lp *langParser, src []byte) (string, []symbols.Capture, error) {
 	if !lp.hasTags || lp.query == nil {
 		return "notags", nil, nil
 	}
-	cursor := tree_sitter.NewQueryCursor()
-	defer cursor.Close()
+	cursor := acquireCursor()
+	completed := false
+	defer func() {
+		if !completed {
+			cursor.Close()
+			return
+		}
+		releaseCursor(cursor)
+	}()
 	matches := cursor.Matches(lp.query, root, src)
-	names := lp.query.CaptureNames()
+	names := lp.captureNames
 	var caps []symbols.Capture
 	match := 0
 	for {
@@ -282,5 +346,6 @@ func runTags(lp *langParser, src []byte) (string, []symbols.Capture, error) {
 		}
 		match++
 	}
+	completed = true
 	return "tags", caps, nil
 }

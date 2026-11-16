@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -51,6 +52,15 @@ type Daemon struct {
 	saveMu   sync.Mutex
 	dirty    bool
 	lastSave time.Time
+
+	loadMs     int64
+	walkMs     int64
+	trigramMs  int64
+	symbolMs   int64
+	saveMs     int64
+	indexBytes int64
+	logMu      sync.Mutex
+	logPath    string
 }
 
 // New returns a daemon for root. Root must be a directory.
@@ -100,6 +110,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	if err := stateDirMatches(dirFile, dir); err != nil {
 		return err
 	}
+	d.setLogDir(dir)
 	sock := filepath.Join(dir, "daemon.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
@@ -171,7 +182,7 @@ func (d *Daemon) Handle(ctx context.Context, req query.Request) query.Response {
 }
 
 // Build walks the worktree, publishes the file list, then the trigram postings.
-// A version-1 snapshot keeps file ids and skips the read when the size matches
+// A snapshot keeps file ids and skips reads when size and mtime match
 // and that file is already trigrammed. The snapshot is saved once trigrams are queryable.
 func (d *Daemon) Build(ctx context.Context) error {
 	dir, dirErr := ensureStateDir(d.root)
@@ -180,41 +191,76 @@ func (d *Daemon) Build(ctx context.Context) error {
 		d.once.Do(func() { close(d.ready) })
 		return dirErr
 	}
+	d.setLogDir(dir)
 	d.snapDir = filepath.Join(dir, "snapshot")
+	tLoad := time.Now()
 	loaded := d.store.Load(d.snapDir)
+	loadMs := time.Since(tLoad).Milliseconds()
 	prev := map[string]store.FileRecord{}
 	if loaded {
 		for _, rec := range d.store.View().Files {
 			prev[rec.Path] = rec
 		}
-	}
-	// Size is compared first. A same-size edit made while this process is down
-	// stays cached until the size changes or a watch event reads the file.
-	files, dirs, walkErrors, err := index.ScanReusing(d.root, func(rel string, size int64) ([]byte, bool) {
-		old, ok := prev[rel]
-		if !ok || old.Size != size {
-			return nil, false
+		indexBytes := snapshotPayloadBytes(d.snapDir)
+		d.mu.Lock()
+		d.loadMs = loadMs
+		if indexBytes > 0 {
+			d.indexBytes = indexBytes
 		}
-		return old.Hash, true
-	})
+		d.mu.Unlock()
+		d.logf("INFO phase=load duration_ms=%d bytes=%d files=%d", loadMs, indexBytes, len(prev))
+	} else if _, statErr := os.Lstat(filepath.Join(d.snapDir, "manifest.gob")); statErr == nil {
+		d.logf("WARN stage=load path=%q err=invalid_or_corrupt_snapshot", d.snapDir)
+	}
+	tWalk := time.Now()
+	files, dirs, walkErrors, err := index.ScanMeta(d.root)
+	walkMs := time.Since(tWalk).Milliseconds()
+	if err != nil {
+		d.logError("walk", d.root, err)
+	}
 	d.publishScan(files, loaded, prev)
 	d.mu.Lock()
+	d.walkMs = walkMs
 	d.errors += walkErrors
 	d.mu.Unlock()
+	if walkErrors > 0 {
+		d.logf("WARN phase=walk path=%q unreadable_entries=%d", d.root, walkErrors)
+	}
+	d.logf("INFO phase=walk duration_ms=%d files_listed=%d dirs=%d errors=%d", walkMs, len(files), len(dirs), walkErrors)
 	d.refreshCounts()
 	d.once.Do(func() { close(d.ready) })
 	if d.cache == nil {
 		d.cache = grammar.Outline{}
 	}
 	d.cache.Start(extensions(files))
+	tTri := time.Now()
 	triErr := d.indexTrigrams(ctx)
+	trigramMs := time.Since(tTri).Milliseconds()
 	d.refreshCounts()
+	d.mu.Lock()
+	d.trigramMs = trigramMs
+	indexed := d.indexed
+	d.mu.Unlock()
+	d.logf("INFO phase=trigrams duration_ms=%d files_indexed=%d", trigramMs, indexed)
 	d.noteDirty()
 	d.flushSave(true)
+	tSym := time.Now()
 	d.symbolPass(ctx)
+	symbolMs := time.Since(tSym).Milliseconds()
 	d.refreshCounts()
+	d.mu.Lock()
+	d.symbolMs = symbolMs
+	symbolled := d.symbolled
+	d.mu.Unlock()
+	d.logf("INFO phase=symbols duration_ms=%d files_symbolled=%d", symbolMs, symbolled)
 	d.noteDirty()
 	d.flushSave(true)
+	d.mu.Lock()
+	indexBytes := d.indexBytes
+	errs := d.errors
+	d.mu.Unlock()
+	d.logf("INFO phase=ready total_ms=%d load_ms=%d walk_ms=%d trigram_ms=%d symbol_ms=%d index_bytes=%d errors=%d",
+		loadMs+walkMs+trigramMs+symbolMs, loadMs, walkMs, trigramMs, symbolMs, indexBytes, errs)
 	d.bg.Add(1)
 	go func() {
 		defer d.bg.Done()
@@ -228,31 +274,86 @@ func (d *Daemon) Build(ctx context.Context) error {
 
 func (d *Daemon) indexTrigrams(ctx context.Context) error {
 	view := d.store.View()
-	var grams []store.FileGrams
+	var todo []store.FileRecord
 	for _, file := range view.Files {
+		if !file.Trigrammed {
+			todo = append(todo, file)
+		}
+	}
+	var upserts []store.Input
+	var grams []store.FileGrams
+	if len(todo) > 0 {
+		type result struct {
+			upsert store.Input
+			grams  store.FileGrams
+		}
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(todo) {
+			workers = len(todo)
+		}
+		jobs := make(chan store.FileRecord)
+		results := make(chan result, workers*2)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for file := range jobs {
+					if ctx.Err() != nil {
+						continue
+					}
+					body, size, mtime, hash, readErr := index.ReadAndHash(d.root, file.Path)
+					var got []uint32
+					if readErr != nil {
+						d.logError("trigram_read", file.Path, readErr)
+						size = file.Size
+						mtime = file.Mtime
+					} else if hash != nil {
+						got = search.Trigrams(body)
+					}
+					d.mu.Lock()
+					d.indexed++
+					d.mu.Unlock()
+					results <- result{
+						upsert: store.Input{Path: file.Path, Size: size, Mtime: mtime, Hash: hash},
+						grams:  store.FileGrams{Path: file.Path, Grams: got},
+					}
+				}
+			}()
+		}
+		go func() {
+			defer close(jobs)
+			for _, file := range todo {
+				select {
+				case jobs <- file:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		go func() {
+			wg.Wait()
+			close(results)
+		}()
+		upserts = make([]store.Input, 0, len(todo))
+		grams = make([]store.FileGrams, 0, len(todo))
+		for res := range results {
+			upserts = append(upserts, res.upsert)
+			grams = append(grams, res.grams)
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if file.Trigrammed {
-			continue
-		}
-		var got []uint32
-		if file.Hash != nil {
-			body, err := index.Contents(d.root, file.Path)
-			if err != nil {
-				d.bumpError()
-			} else {
-				got = search.Trigrams(body)
-			}
-		}
-		grams = append(grams, store.FileGrams{Path: file.Path, Grams: got})
 	}
 	phase := ""
 	if view.Phase != "symbols" && view.Phase != "ready" {
 		phase = "symbols"
 	}
-	if len(grams) > 0 || phase != "" {
-		d.store.Swap(store.Update{Grams: grams, Phase: phase})
+	if len(upserts) > 0 || len(grams) > 0 || phase != "" {
+		d.store.Swap(store.Update{Upserts: upserts, Grams: grams, Phase: phase})
 	}
 	return nil
 }
@@ -261,7 +362,7 @@ func (d *Daemon) publishScan(files []index.File, loaded bool, prev map[string]st
 	if !loaded {
 		inputs := make([]store.Input, len(files))
 		for i, file := range files {
-			inputs[i] = store.Input{Path: file.Path, Size: file.Size, Hash: file.Hash}
+			inputs[i] = store.Input{Path: file.Path, Size: file.Size, Mtime: file.Mtime, Hash: file.Hash}
 		}
 		d.store.PublishFiles(inputs)
 		return
@@ -271,10 +372,10 @@ func (d *Daemon) publishScan(files []index.File, loaded bool, prev map[string]st
 	for _, file := range files {
 		seen[file.Path] = true
 		old, ok := prev[file.Path]
-		if ok && old.Size == file.Size && bytes.Equal(old.Hash, file.Hash) {
+		if ok && old.Size == file.Size && (old.Mtime == 0 || old.Mtime == file.Mtime) {
 			continue
 		}
-		upserts = append(upserts, store.Input{Path: file.Path, Size: file.Size, Hash: file.Hash})
+		upserts = append(upserts, store.Input{Path: file.Path, Size: file.Size, Mtime: file.Mtime, Hash: file.Hash})
 	}
 	var deleted []uint32
 	for path, rec := range prev {
@@ -409,6 +510,12 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 	toSymbol := d.toSymbol
 	errs := d.errors
 	unavailable := append([]string(nil), d.unavailable...)
+	loadMs := d.loadMs
+	walkMs := d.walkMs
+	trigramMs := d.trigramMs
+	symbolMs := d.symbolMs
+	saveMs := d.saveMs
+	indexBytes := d.indexBytes
 	d.mu.Unlock()
 	downloading := ""
 	if d.cache != nil {
@@ -437,6 +544,12 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 			Grammar:        downloading,
 			Partial:        phase != "ready",
 			Errors:         errs,
+			LoadMs:         loadMs,
+			WalkMs:         walkMs,
+			TrigramMs:      trigramMs,
+			SymbolMs:       symbolMs,
+			SaveMs:         saveMs,
+			IndexBytes:     indexBytes,
 		},
 	}
 }
@@ -473,13 +586,13 @@ func message(phase string, indexed, listed, symbolled, toSymbol int, downloading
 func (d *Daemon) watch(ctx context.Context, dirs []string) {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		d.bumpError()
+		d.logError("watch_init", d.root, err)
 		return
 	}
 	defer watcher.Close()
 	for _, dir := range dirs {
 		if err := watcher.Add(dir); err != nil {
-			d.bumpError()
+			d.logError("watch_add", dir, err)
 		}
 	}
 	pending := map[string]time.Time{}
@@ -500,15 +613,15 @@ func (d *Daemon) watch(ctx context.Context, dirs []string) {
 				info, err := os.Lstat(ev.Name)
 				if err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
 					if err := watcher.Add(ev.Name); err != nil {
-						d.bumpError()
+						d.logError("watch_add", ev.Name, err)
 					}
 				}
 			}
-		case _, ok := <-watcher.Errors:
+		case watchErr, ok := <-watcher.Errors:
 			if !ok {
 				return
 			}
-			d.bumpError()
+			d.logError("watch", d.root, watchErr)
 		case now := <-tick.C:
 			for path, due := range pending {
 				if !now.Before(due) {
@@ -538,7 +651,7 @@ func (d *Daemon) applyPath(full string) {
 	}
 	file, listed, err := index.Lookup(d.root, rel)
 	if err != nil {
-		d.bumpError()
+		d.logError("watch_lookup", rel, err)
 	}
 	id := d.fileID(rel)
 	if !listed {
@@ -546,6 +659,7 @@ func (d *Daemon) applyPath(full string) {
 			d.store.Swap(store.Update{Deleted: []uint32{id}, Phase: "symbols"})
 			d.finishPhase()
 			d.noteDirty()
+			d.logf("INFO phase=watch path=%q action=delete", rel)
 		}
 		d.refreshCounts()
 		return
@@ -560,16 +674,17 @@ func (d *Daemon) applyPath(full string) {
 	if file.Hash != nil {
 		body, readErr := index.Contents(d.root, rel)
 		if readErr != nil {
-			d.bumpError()
+			d.logError("watch_read", rel, readErr)
 		} else {
 			grams = search.Trigrams(body)
 		}
 	}
 	d.store.Swap(store.Update{
-		Upserts: []store.Input{{Path: file.Path, Size: file.Size, Hash: file.Hash}},
+		Upserts: []store.Input{{Path: file.Path, Size: file.Size, Mtime: file.Mtime, Hash: file.Hash}},
 		Grams:   []store.FileGrams{{Path: file.Path, Grams: grams}},
 		Phase:   "symbols",
 	})
+	d.logf("INFO phase=watch path=%q action=update size=%d", rel, file.Size)
 	if rec, ok := d.record(rel); ok && rec.Hash != nil {
 		d.symbolOne(rec)
 	} else {
@@ -638,10 +753,22 @@ func (d *Daemon) flushSave(force bool) {
 	if !force && time.Since(d.lastSave) < 2*time.Second {
 		return
 	}
+	tSave := time.Now()
 	if err := d.store.Save(d.snapDir); err != nil {
-		d.bumpError()
+		d.logError("save", d.snapDir, err)
 		return
 	}
+	saveMs := time.Since(tSave).Milliseconds()
+	indexBytes := snapshotPayloadBytes(d.snapDir)
+	d.mu.Lock()
+	d.saveMs = saveMs
+	if indexBytes > 0 {
+		d.indexBytes = indexBytes
+	}
+	d.mu.Unlock()
+	view := d.store.View()
+	d.logf("INFO phase=save duration_ms=%d bytes=%d files=%d trigrams=%d symbols=%d edges=%d",
+		saveMs, indexBytes, len(view.Files), view.TrigramCount(), len(view.Symbols), len(view.Edges))
 	d.dirty = false
 	d.lastSave = time.Now()
 }
@@ -650,6 +777,41 @@ func (d *Daemon) bumpError() {
 	d.mu.Lock()
 	d.errors++
 	d.mu.Unlock()
+}
+
+func (d *Daemon) setLogDir(dir string) {
+	d.logMu.Lock()
+	d.logPath = filepath.Join(dir, "daemon.log")
+	d.logMu.Unlock()
+}
+
+func (d *Daemon) logf(format string, args ...any) {
+	d.logMu.Lock()
+	defer d.logMu.Unlock()
+	if d.logPath == "" {
+		return
+	}
+	fd, err := unix.Open(d.logPath, unix.O_WRONLY|unix.O_CREAT|unix.O_APPEND|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return
+	}
+	f := os.NewFile(uintptr(fd), d.logPath)
+	defer f.Close()
+	line := fmt.Sprintf(format, args...)
+	fmt.Fprintf(f, "%s %s\n", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), line)
+}
+
+func (d *Daemon) logError(stage, path string, err error) {
+	d.bumpError()
+	d.logf("ERROR stage=%s path=%q err=%v", stage, path, err)
+}
+
+func snapshotPayloadBytes(snapDir string) int64 {
+	info, err := os.Lstat(filepath.Join(snapDir, "files.gob"))
+	if err != nil {
+		return 0
+	}
+	return info.Size()
 }
 
 // apply is used by the race test to swap while finds are in flight.
@@ -662,28 +824,72 @@ func (d *Daemon) symbolPass(ctx context.Context) {
 		d.cache = grammar.Outline{}
 	}
 	view := d.store.View()
-	var batches []store.FileSymbols
+	var todo []store.FileRecord
 	for _, file := range view.Files {
-		if ctx.Err() != nil {
-			break
-		}
 		if file.Symbolled || file.Hash == nil {
 			continue
 		}
-		batch, ok := d.extractPath(file)
-		if !ok {
-			continue
+		todo = append(todo, file)
+	}
+	if len(todo) > 0 {
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
 		}
-		batches = append(batches, batch)
+		if workers > len(todo) {
+			workers = len(todo)
+		}
+		jobs := make(chan store.FileRecord)
+		results := make(chan store.FileSymbols, workers*2)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for file := range jobs {
+					if ctx.Err() != nil {
+						continue
+					}
+					batch, ok := d.extractPath(file)
+					if ok {
+						results <- batch
+					}
+				}
+			}()
+		}
+		go func() {
+			defer close(jobs)
+			for _, file := range todo {
+				select {
+				case jobs <- file:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		go func() {
+			wg.Wait()
+			close(results)
+		}()
+		const batchSize = 256
+		chunk := make([]store.FileSymbols, 0, batchSize)
+		for batch := range results {
+			chunk = append(chunk, batch)
+			if len(chunk) >= batchSize {
+				d.store.Swap(store.Update{Symbols: chunk})
+				d.refreshCounts()
+				chunk = chunk[:0]
+			}
+		}
+		if len(chunk) > 0 {
+			d.store.Swap(store.Update{Symbols: chunk})
+		}
 	}
 	// Finish after extraction so a cached language is not held for one still downloading.
 	unavailable := d.cache.Finish(ctx)
 	d.mu.Lock()
 	d.unavailable = unavailable
 	d.mu.Unlock()
-	if len(batches) > 0 {
-		d.store.Swap(store.Update{Symbols: batches})
-	}
 	d.resolveAndPhase()
 }
 
@@ -731,7 +937,7 @@ func allSymbolled(view *store.Snapshot) bool {
 func (d *Daemon) extractPath(file store.FileRecord) (store.FileSymbols, bool) {
 	body, err := index.Contents(d.root, file.Path)
 	if err != nil {
-		d.bumpError()
+		d.logError("symbols_read", file.Path, err)
 		syms, _, _ := symbols.FromTags(file.ID, file.Path, nil, nil, false, false)
 		return store.FileSymbols{Path: file.Path, Symbols: syms}, true
 	}
@@ -741,8 +947,8 @@ func (d *Daemon) extractPath(file store.FileRecord) (store.FileSymbols, bool) {
 
 func (d *Daemon) extractBytes(fileID uint32, filePath string, body []byte) (syms []store.Symbol, edges []store.Edge) {
 	defer func() {
-		if recover() != nil {
-			d.bumpError()
+		if r := recover(); r != nil {
+			d.logError("symbols_panic", filePath, fmt.Errorf("%v", r))
 			syms, _, _ = symbols.FromTags(fileID, filePath, body, nil, false, false)
 			edges = nil
 		}
@@ -752,7 +958,11 @@ func (d *Daemon) extractBytes(fileID uint32, filePath string, body []byte) (syms
 	}
 	kind, caps, err := d.cache.Extract(filePath, body)
 	if err != nil || kind == "failed" {
-		d.bumpError()
+		extractErr := err
+		if extractErr == nil {
+			extractErr = fmt.Errorf("grammar extract failed")
+		}
+		d.logError("symbols_extract", filePath, extractErr)
 		syms, _, _ = symbols.FromTags(fileID, filePath, body, nil, false, false)
 		return syms, nil
 	}
@@ -760,7 +970,7 @@ func (d *Daemon) extractBytes(fileID uint32, filePath string, body []byte) (syms
 	case "tags":
 		syms, edges, failed := symbols.FromTags(fileID, filePath, body, caps, true, true)
 		if failed {
-			d.bumpError()
+			d.logError("symbols_tags", filePath, fmt.Errorf("tag query failed"))
 		}
 		return syms, edges
 	case "notags":
@@ -862,7 +1072,10 @@ func (d *Daemon) symbolMap(ctx context.Context, req query.Request) query.Respons
 	}
 	resp := d.statusResponse(true)
 	resp.OK = true
-	resp.Lines = symbols.Map(d.store.View(), req.Query, req.Budget)
+	view := d.store.View()
+	lines, syms := symbols.MapSymbols(view, req.Query, req.Budget)
+	resp.Lines = lines
+	resp.Symbols = refs(view, syms, 0)
 	return resp
 }
 

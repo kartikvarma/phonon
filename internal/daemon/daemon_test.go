@@ -259,6 +259,38 @@ func TestSecondBuildReusesUnchangedFile(t *testing.T) {
 	}
 }
 
+func TestSecondBuildDetectsSameSizeEdit(t *testing.T) {
+	root := t.TempDir()
+	edit := filepath.Join(root, "same.go")
+	if err := os.WriteFile(edit, []byte("package a\nvar foo = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first := mustDaemon(t, root)
+	if err := first.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	nextBody := []byte("package a\nvar bar = 1\n")
+	if err := os.WriteFile(edit, nextBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(edit, future, future); err != nil {
+		t.Fatal(err)
+	}
+	second := mustDaemon(t, root)
+	if err := second.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	bar := second.Handle(t.Context(), query.Request{Op: "search", Query: "bar"})
+	if !bar.OK || len(bar.Hits) != 1 {
+		t.Fatalf("expected bar after same-size edit, got %+v", bar)
+	}
+	foo := second.Handle(t.Context(), query.Request{Op: "search", Query: "foo"})
+	if !foo.OK || len(foo.Hits) != 0 {
+		t.Fatalf("expected stale foo removed, got %+v", foo)
+	}
+}
+
 func TestBadSnapshotIsRebuilt(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\n"), 0o644); err != nil {
@@ -586,4 +618,56 @@ func mustDaemon(t *testing.T, root string) *Daemon {
 	}
 	t.Cleanup(func() { d.bg.Wait() })
 	return d
+}
+
+func TestDaemonLogAndTelemetry(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nfunc Hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(root, "secret.go")
+	if err := os.WriteFile(bad, []byte("package secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bad, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(bad, 0o644) })
+	unreadable := false
+	if f, err := os.Open(bad); err != nil {
+		unreadable = true
+	} else {
+		f.Close()
+	}
+
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := d.Handle(t.Context(), query.Request{Op: "status"})
+	if !resp.OK {
+		t.Fatalf("status error: %+v", resp.Error)
+	}
+	if resp.Status.IndexBytes <= 0 {
+		t.Fatalf("expected IndexBytes > 0, got %+v", resp.Status)
+	}
+	if unreadable && resp.Status.Errors == 0 {
+		t.Fatalf("expected unreadable file to increment Errors, got %+v", resp.Status)
+	}
+
+	logPath := filepath.Join(root, ".context-engine", "daemon.log")
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read daemon.log: %v", err)
+	}
+	logText := string(raw)
+	for _, want := range []string{"INFO phase=walk ", "INFO phase=trigrams ", "INFO phase=symbols ", "INFO phase=save ", "bytes=", "INFO phase=ready "} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("daemon.log missing %q:\n%s", want, logText)
+		}
+	}
+	if unreadable && !strings.Contains(logText, `ERROR stage=trigram_read path="secret.go"`) {
+		t.Fatalf("daemon.log missing trigram_read error for secret.go:\n%s", logText)
+	}
 }

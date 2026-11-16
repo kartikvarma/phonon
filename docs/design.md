@@ -160,7 +160,7 @@ internal/query
 internal/mcp
 ```
 
-`cmd/context-engine` is the only `main` package. Subcommands are `daemon`, `find`, `search`, `define`, `callers`, `map`, `status`, and `mcp`.
+`cmd/context-engine` builds the `ace` CLI binary (`go build -o ace ./cmd/context-engine`). Subcommands are `daemon`, `find`, `search`, `define`, `callers`, `map`, `status`, and `mcp`.
 
 ## Threat model
 

@@ -25,9 +25,10 @@ const (
 // File is one regular file under the walk root.
 // Hash is nil when the file is larger than 8 MiB or its first 8192 bytes contain a NUL.
 type File struct {
-	Path string
-	Size int64
-	Hash []byte
+	Path  string
+	Size  int64
+	Mtime int64
+	Hash  []byte
 }
 
 // Walk lists regular files under root. Paths are slash-separated and relative
@@ -35,23 +36,29 @@ type File struct {
 // .context-engine are skipped. errors counts directories and files that could
 // not be read. The walk does not invoke git.
 func Walk(root string) ([]File, int, error) {
-	files, _, errors, err := scan(root, nil)
+	files, _, errors, err := scan(root, nil, false)
 	return files, errors, err
 }
 
 // Scan lists files and the directories the walk descended into.
 // Directory paths are absolute, so a watcher can subscribe to them.
 func Scan(root string) ([]File, []string, int, error) {
-	return scan(root, nil)
+	return scan(root, nil, false)
+}
+
+// ScanMeta lists files and directories using directory metadata only,
+// without opening files or computing content hashes.
+func ScanMeta(root string) ([]File, []string, int, error) {
+	return scan(root, nil, true)
 }
 
 // ScanReusing lists files. reuse is consulted before a file is opened.
 // A true result supplies the hash and the file is not read.
 func ScanReusing(root string, reuse func(rel string, size int64) ([]byte, bool)) ([]File, []string, int, error) {
-	return scan(root, reuse)
+	return scan(root, reuse, false)
 }
 
-func scan(root string, reuse func(rel string, size int64) ([]byte, bool)) ([]File, []string, int, error) {
+func scan(root string, reuse func(rel string, size int64) ([]byte, bool), metaOnly bool) ([]File, []string, int, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, nil, 0, err
@@ -151,7 +158,11 @@ func scan(root string, reuse func(rel string, size int64) ([]byte, bool)) ([]Fil
 			files = append(files, File{Path: rel})
 			return nil
 		}
-		file := File{Path: rel, Size: info.Size()}
+		file := File{Path: rel, Size: info.Size(), Mtime: info.ModTime().UnixNano()}
+		if metaOnly {
+			files = append(files, file)
+			return nil
+		}
 		if reuse != nil {
 			if hash, ok := reuse(rel, info.Size()); ok {
 				if hash != nil {
@@ -210,7 +221,7 @@ func Lookup(root, rel string) (File, bool, error) {
 	if rulesAt(abs, dir).Match(rel, false) {
 		return File{}, false, nil
 	}
-	file := File{Path: rel, Size: info.Size()}
+	file := File{Path: rel, Size: info.Size(), Mtime: info.ModTime().UnixNano()}
 	hash, err := contentHash(full, info.Size())
 	if err != nil {
 		return file, true, err
@@ -219,8 +230,52 @@ func Lookup(root, rel string) (File, bool, error) {
 	return file, true, nil
 }
 
-// Contents reads a regular file Lookup would list. A symlink component is refused.
-func Contents(root, rel string) ([]byte, error) {
+// ReadAndHash reads a regular file once, probes the first 8192 bytes for NUL,
+// and computes its SHA-256 hash when under 8 MiB and non-binary.
+func ReadAndHash(root, rel string) (body []byte, size int64, mtime int64, hash []byte, err error) {
+	if rel == "" || hasDotDot(rel) {
+		return nil, 0, 0, nil, fmt.Errorf("path leaves the root")
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, 0, 0, nil, err
+	}
+	full, ok := pathInside(abs, rel)
+	if !ok {
+		return nil, 0, 0, nil, fmt.Errorf("path leaves the root")
+	}
+	f, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, 0, 0, nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, 0, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, 0, nil, fmt.Errorf("file is not searchable")
+	}
+	size = info.Size()
+	mtime = info.ModTime().UnixNano()
+	if size > maxHashBytes {
+		return nil, size, mtime, nil, nil
+	}
+	buf := make([]byte, size)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return nil, size, mtime, nil, err
+	}
+	take := min(len(buf), binaryProbeLen)
+	if bytes.IndexByte(buf[:take], 0) >= 0 {
+		return nil, size, mtime, nil, nil
+	}
+	sum := sha256.Sum256(buf)
+	return buf, size, mtime, sum[:], nil
+}
+
+// ReadInto reads a regular file Lookup would list into buf, growing it if needed.
+// A symlink component is refused.
+func ReadInto(root, rel string, buf []byte) ([]byte, error) {
 	if rel == "" || hasDotDot(rel) {
 		return nil, fmt.Errorf("path leaves the root")
 	}
@@ -244,11 +299,21 @@ func Contents(root, rel string) ([]byte, error) {
 	if !info.Mode().IsRegular() || info.Size() > maxHashBytes {
 		return nil, fmt.Errorf("file is not searchable")
 	}
-	buf := make([]byte, info.Size())
+	n := int(info.Size())
+	if cap(buf) < n {
+		buf = make([]byte, n)
+	} else {
+		buf = buf[:n]
+	}
 	if _, err := io.ReadFull(f, buf); err != nil {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// Contents reads a regular file Lookup would list. A symlink component is refused.
+func Contents(root, rel string) ([]byte, error) {
+	return ReadInto(root, rel, nil)
 }
 
 func rulesAt(abs, dir string) *ignore.Set {

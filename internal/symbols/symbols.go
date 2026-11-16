@@ -512,9 +512,11 @@ func family(filePath string) string {
 // Resolve turns relative ./ and ../ imports, and unique call or heritage names,
 // into extracted edges. Zero or many candidates stay unresolved.
 func Resolve(files []store.FileRecord, syms []store.Symbol, edges []store.Edge) []store.Edge {
-	pathOf := map[uint32]string{}
+	pathOf := make(map[uint32]string, len(files))
+	byPath := make(map[string]uint32, len(files))
 	for _, file := range files {
 		pathOf[file.ID] = file.Path
+		byPath[file.Path] = file.ID
 	}
 	byFile := map[uint32][]store.Symbol{}
 	byID := map[uint64]store.Symbol{}
@@ -532,7 +534,7 @@ func Resolve(files []store.FileRecord, syms []store.Symbol, edges []store.Edge) 
 		if !ok {
 			continue
 		}
-		target, unique := resolveImport(pathOf[from.FileID], edge.Unresolved, files)
+		target, unique := resolveImport(pathOf[from.FileID], edge.Unresolved, byPath)
 		if !unique {
 			continue
 		}
@@ -556,11 +558,7 @@ func Resolve(files []store.FileRecord, syms []store.Symbol, edges []store.Edge) 
 			out[i].Confidence = "extracted"
 			continue
 		}
-		var pool []store.Symbol
-		for fileID := range imported[from.FileID] {
-			pool = append(pool, byFile[fileID]...)
-		}
-		if id, ok := uniqueName(pool, edge.Unresolved); ok {
+		if id, ok := uniqueNameInFiles(byFile, imported[from.FileID], edge.Unresolved); ok {
 			out[i].To = id
 			out[i].Confidence = "extracted"
 		}
@@ -584,7 +582,31 @@ func uniqueName(syms []store.Symbol, name string) (uint64, bool) {
 	return id, true
 }
 
-func resolveImport(fromPath, text string, files []store.FileRecord) (uint32, bool) {
+func uniqueNameInFiles(byFile map[uint32][]store.Symbol, files map[uint32]bool, name string) (uint64, bool) {
+	if len(files) == 0 {
+		return 0, false
+	}
+	var id uint64
+	n := 0
+	for fileID := range files {
+		for _, sym := range byFile[fileID] {
+			if sym.Kind == "file" || sym.Name != name {
+				continue
+			}
+			n++
+			if n > 1 {
+				return 0, false
+			}
+			id = sym.ID
+		}
+	}
+	if n != 1 {
+		return 0, false
+	}
+	return id, true
+}
+
+func resolveImport(fromPath, text string, byPath map[string]uint32) (uint32, bool) {
 	text = strings.TrimSpace(text)
 	text = strings.Trim(text, `"'`)
 	if !strings.HasPrefix(text, "./") && !strings.HasPrefix(text, "../") {
@@ -597,10 +619,6 @@ func resolveImport(fromPath, text string, files []store.FileRecord) (uint32, boo
 	joined := path.Clean(path.Join(dir, text))
 	if joined == ".." || strings.HasPrefix(joined, "../") {
 		return 0, false
-	}
-	byPath := map[string]uint32{}
-	for _, file := range files {
-		byPath[file.Path] = file.ID
 	}
 	var hits []uint32
 	add := func(p string) {
@@ -711,9 +729,20 @@ func lineHits(sym store.Symbol, line int) bool {
 }
 
 func walkCalls(view *store.Snapshot, start store.Symbol, direction string, depth int) []Call {
-	byID := map[uint64]store.Symbol{}
+	byID := make(map[uint64]store.Symbol, len(view.Symbols))
 	for _, sym := range view.Symbols {
 		byID[sym.ID] = sym
+	}
+	adj := make(map[uint64][]uint64)
+	for _, edge := range view.Edges {
+		if edge.Kind != "calls" || edge.To == 0 {
+			continue
+		}
+		if direction == "out" {
+			adj[edge.From] = append(adj[edge.From], edge.To)
+		} else {
+			adj[edge.To] = append(adj[edge.To], edge.From)
+		}
 	}
 	pathOf := filePaths(view)
 	seen := map[uint64]bool{start.ID: true}
@@ -722,21 +751,7 @@ func walkCalls(view *store.Snapshot, start store.Symbol, direction string, depth
 	for d := 1; d <= depth; d++ {
 		var next []uint64
 		for _, id := range cur {
-			for _, edge := range view.Edges {
-				if edge.Kind != "calls" || edge.To == 0 {
-					continue
-				}
-				var other uint64
-				if direction == "out" {
-					if edge.From != id {
-						continue
-					}
-					other = edge.To
-				} else if edge.To != id {
-					continue
-				} else {
-					other = edge.From
-				}
+			for _, other := range adj[id] {
 				if other == start.ID || seen[other] {
 					continue
 				}
@@ -768,8 +783,14 @@ func walkCalls(view *store.Snapshot, start store.Symbol, direction string, depth
 // Map renders signature lines of the highest-ranked files until budget tokens are spent.
 // One token is four UTF-8 bytes, rounded up per line. An empty query returns no lines.
 func Map(view *store.Snapshot, query string, budget int) []string {
+	lines, _ := MapSymbols(view, query, budget)
+	return lines
+}
+
+// MapSymbols behaves like Map and also returns the corresponding symbol records.
+func MapSymbols(view *store.Snapshot, query string, budget int) ([]string, []store.Symbol) {
 	if view == nil || strings.TrimSpace(query) == "" {
-		return nil
+		return nil, nil
 	}
 	if budget <= 0 {
 		budget = 1024
@@ -826,6 +847,7 @@ func Map(view *store.Snapshot, query string, budget int) []string {
 	}
 	used := 0
 	var lines []string
+	var syms []store.Symbol
 	for _, id := range ids {
 		sigs := byFile[id]
 		sort.SliceStable(sigs, func(i, j int) bool {
@@ -841,13 +863,14 @@ func Map(view *store.Snapshot, query string, budget int) []string {
 				cost = 1
 			}
 			if used+cost > budget {
-				return lines
+				return lines, syms
 			}
 			lines = append(lines, sym.Sig)
+			syms = append(syms, sym)
 			used += cost
 		}
 	}
-	return lines
+	return lines, syms
 }
 
 func pageRank(personal map[uint32]float64, weight map[[2]uint32]float64) map[uint32]float64 {

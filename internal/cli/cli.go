@@ -317,14 +317,15 @@ func runCallers(args []string, stdout io.Writer) int {
 }
 
 func runMap(args []string, stdout io.Writer) int {
-	args = reorderFlags(args, "root", "tokens")
-	if code := rejectUnknown(args, stdout, "root", "tokens", "json", "help", "h"); code != 0 {
+	args = reorderFlags(args, "root", "tokens", "fields")
+	if code := rejectUnknown(args, stdout, "root", "tokens", "fields", "json", "help", "h"); code != 0 {
 		return code
 	}
 	fs := flag.NewFlagSet("map", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	rootFlag := fs.String("root", "", "worktree root")
 	tokens := fs.Int("tokens", 0, "token budget")
+	fields := fs.String("fields", "", "extra columns")
 	asJSON := fs.Bool("json", false, "print the socket object")
 	help := fs.Bool("help", false, "show flags")
 	if err := fs.Parse(args); err != nil {
@@ -348,7 +349,7 @@ func runMap(args []string, stdout io.Writer) int {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
 		return 1
 	}
-	return writeResp(stdout, resp, *asJSON, query.FormatMap(resp))
+	return writeResp(stdout, resp, *asJSON, query.FormatMap(resp, splitFields(*fields)...))
 }
 
 func writeResp(stdout io.Writer, resp query.Response, asJSON bool, text string) int {
@@ -376,7 +377,7 @@ func exitCode(resp query.Response) int {
 }
 
 func parseRoot(args []string, stdout io.Writer) (string, []string, int) {
-	fs := flag.NewFlagSet("context-engine", flag.ContinueOnError)
+	fs := flag.NewFlagSet("ace", flag.ContinueOnError)
 	var discard bytes.Buffer
 	fs.SetOutput(&discard)
 	rootFlag := fs.String("root", "", "worktree root")
@@ -481,31 +482,31 @@ func splitFields(raw string) []string {
 	return out
 }
 
-const helpText = `context-engine [--root PATH]
-context-engine find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
-context-engine search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
-context-engine define NAME [--root PATH] [--fields LIST] [--json]
-context-engine callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
-context-engine map [QUERY] [--root PATH] [--tokens N] [--json]
-context-engine status [--root PATH] [--json]
-context-engine mcp --root PATH
-context-engine daemon --root PATH
+const helpText = `ace [--root PATH]
+ace find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
+ace search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
+ace define NAME [--root PATH] [--fields LIST] [--json]
+ace callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
+ace map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
+ace status [--root PATH] [--json]
+ace mcp --root PATH
+ace daemon --root PATH
 `
 
-const defineHelp = `context-engine define NAME [--root PATH] [--partial] [--fields LIST] [--json]
+const defineHelp = `ace define NAME [--root PATH] [--partial] [--fields LIST] [--json]
 `
 
-const callersHelp = `context-engine callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
+const callersHelp = `ace callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
 `
 
-const mapHelp = `context-engine map [QUERY] [--root PATH] [--tokens N] [--json]
+const mapHelp = `ace map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
 `
 
-const findHelp = `context-engine find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
+const findHelp = `ace find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
 `
 
-const searchHelp = `context-engine search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
+const searchHelp = `ace search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
 `
 
-const mcpHelp = `context-engine mcp --root PATH
+const mcpHelp = `ace mcp --root PATH
 `

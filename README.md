@@ -30,13 +30,18 @@ When the repository is public, the token header is unnecessary:
 curl -fsSL https://raw.githubusercontent.com/kartikvarma/context-engine/dev/install.sh | bash
 ```
 
-The script clones `dev`, builds `context-engine`, and puts it in `~/.local/bin`. It needs Git and Go 1.26 or newer. A C compiler (`cc`, `gcc`, or `clang`) builds the tree-sitter path. Without one, or with `CONTEXT_ENGINE_TAGS=notreesitter`, symbols come from the line outline. `BINDIR` changes the destination. `CONTEXT_ENGINE_REF` changes the branch.
+The script clones `dev`, builds the `ace` binary, and puts it in `~/.local/bin`. It needs Git and Go 1.26 or newer. A C compiler (`cc`, `gcc`, or `clang`) builds the tree-sitter path. Without one, or with `CONTEXT_ENGINE_TAGS=notreesitter`, symbols come from the line outline. `BINDIR` changes the destination. `CONTEXT_ENGINE_REF` changes the branch.
 
-It then asks how agents should use the engine. The recommended answer is a skill, which tells the agent to run the CLI in the current worktree. The other answer is MCP, which registers `context-engine mcp --root` for one worktree. The question is read from the terminal, because `curl | bash` has already taken standard input. Without a terminal, set `CONTEXT_ENGINE_AGENT` to `skill`, `mcp`, `both`, or `skip`. `CONTEXT_ENGINE_HOSTS` picks from `claude`, `codex`, `pi`, `opencode`, `grok`, and `copilot` (Copilot CLI is the GitHub agent). `CONTEXT_ENGINE_ROOT` is the MCP worktree and defaults to the current directory.
+It then asks how agents should use the engine. The recommended answer is a skill, which tells the agent to run `ace` in the current worktree. The other answer is MCP, which registers `ace mcp --root` for one worktree. The question is read from the terminal, because `curl | bash` has already taken standard input. Without a terminal, set `CONTEXT_ENGINE_AGENT` to `skill`, `mcp`, `both`, or `skip`. `CONTEXT_ENGINE_HOSTS` picks from `claude`, `codex`, `pi`, `opencode`, `grok`, and `copilot` (Copilot CLI is the GitHub agent). `CONTEXT_ENGINE_ROOT` is the MCP worktree and defaults to the current directory.
 
-The skill is copied to `~/.agents/skills/context-engine/`. Claude Code, Codex, and Pi also get a link in their own skill directory. OpenCode, Grok, and Copilot CLI read the shared directory. MCP is written into the worktree: `.mcp.json` (Claude Code and Copilot CLI), `.codex/config.toml`, `.pi/mcp.json`, `opencode.json`, and `.grok/config.toml`. The command in those files is the installed binary, and the root is the absolute path of that worktree. `bash install-agents.sh --test` checks that setup.
+The skill is copied to `~/.agents/skills/context-engine/`. Claude Code, Codex, and Pi also get a link in their own skill directory. OpenCode, Grok, and Copilot CLI read the shared directory. MCP is written into the worktree: `.mcp.json` (Claude Code and Copilot CLI), `.codex/config.toml`, `.pi/mcp.json`, `opencode.json`, and `.grok/config.toml`. The command in those files is the installed binary (`ace` by default), and the root is the absolute path of that worktree. `bash install-agents.sh --test` checks that setup.
 
-The commands are `context-engine` (live status), `find`, `search`, `define`, `callers`, `map`, `status`, `daemon`, and `mcp`. `context-engine mcp --root PATH` speaks MCP on stdio. Tool results are the same TOON as the CLI. The JSON-RPC envelope stays JSON. Closing the MCP process leaves the daemon running.
+The commands are `ace` (live status), `find`, `search`, `define`, `callers`, `map`, `status`, `daemon`, and `mcp`. `ace mcp --root PATH` speaks MCP on stdio. Tool results are the same TOON as the CLI. The JSON-RPC envelope stays JSON. Closing the MCP process leaves the daemon running.
+
+## Debugging & telemetry
+
+- **Phase timings & index size:** `ace status --json` includes per-phase durations (`loadMs`, `walkMs`, `trigramMs`, `symbolMs`, `saveMs`), serialized snapshot payload size (`indexBytes`), and error count (`errors`) in the `status` object.
+- **Persistent debug log:** `<root>/.context-engine/daemon.log` records phase completion durations, snapshot byte sizes and record counts (`files`, `trigrams`, `symbols`, `edges`), incremental watch updates, and detailed per-file `ERROR` lines (`stage`, `path`, `err`).
 
 ## Grammar packs
 
