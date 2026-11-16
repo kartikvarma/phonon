@@ -6,7 +6,7 @@ Local Go engine that indexes one worktree and answers path, content, and symbol 
 
 ```sh
 go test ./...
-go build -o context-engine ./cmd/context-engine
+go build -o ace ./cmd/context-engine
 ```
 
 Symbol extraction loads tree-sitter parsers through cgo and downloads a parser into the user cache the first time a language appears. The pinned pack is tree-sitter-language-pack 1.20.0. Tests must not hit the network. The regex-only path is selected with `-tags notreesitter`:

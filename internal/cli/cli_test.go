@@ -14,7 +14,7 @@ import (
 
 func TestMCPHelpAndUnknownFlag(t *testing.T) {
 	var out bytes.Buffer
-	if code := Run([]string{"mcp", "--help"}, &out); code != 0 || !strings.Contains(out.String(), "context-engine mcp --root PATH") {
+	if code := Run([]string{"mcp", "--help"}, &out); code != 0 || !strings.Contains(out.String(), "ace mcp --root PATH") {
 		t.Fatalf("exit %d\n%s", code, out.String())
 	}
 	out.Reset()
@@ -164,7 +164,7 @@ func TestDefineTOON(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	for _, want := range []string{"symbols[1]{path,line,kind,sig}:", "  a.go,2,func,func Foo() {}", "Run `context-engine callers Foo`"} {
+	for _, want := range []string{"symbols[1]{path,line,kind,sig}:", "  a.go,2,func,func Foo() {}", "Run `ace callers Foo`"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in\n%s", want, text)
 		}
@@ -173,6 +173,22 @@ func TestDefineTOON(t *testing.T) {
 	code := Run([]string{"callers", "Foo", "--nope"}, &out)
 	if code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
 		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+
+	out.Reset()
+	if code = Run([]string{"map", "Foo", "--root", root}, &out); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "lines[2]:\n") || !strings.Contains(out.String(), "  func Foo() {}") {
+		t.Fatalf("default map:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code = Run([]string{"map", "Foo", "--fields", "path,line", "--root", root}, &out); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "symbols[2]{path,line,sig}:\n") || !strings.Contains(out.String(), "  a.go,2,func Foo() {}") {
+		t.Fatalf("map --fields:\n%s", out.String())
 	}
 }
 

@@ -92,6 +92,51 @@ func TestToolsListAndFindMatchTheCLI(t *testing.T) {
 	}
 }
 
+func TestMapFieldsMatchesCLI(t *testing.T) {
+	root := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nfunc Alpha() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go daemon.Serve(ctx, root)
+	waitSocket(t, root)
+	deadline := time.Now().Add(2 * time.Second)
+	var cliDefault, cliFields string
+	for {
+		resp, err := query.Call(root, query.Request{Op: "map", Query: "Alpha"})
+		if err == nil && resp.OK && resp.Status.Message == "Index ready." {
+			cliDefault = query.FormatMap(resp)
+			cliFields = query.FormatMap(resp, "path", "line")
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("index %v %s", err, resp.Status.Message)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	session := startSession(t, ctx, root)
+	defer session.close()
+	session.call(1, "initialize", map[string]any{"protocolVersion": "2025-03-26"})
+
+	defCall := session.call(2, "tools/call", map[string]any{
+		"name":      "map",
+		"arguments": map[string]any{"query": "Alpha"},
+	})
+	if text := toolText(t, defCall); text != cliDefault || !strings.Contains(text, "lines[1]:\n  func Alpha() {}") {
+		t.Fatalf("default map mismatch:\n%s", text)
+	}
+
+	fieldCall := session.call(3, "tools/call", map[string]any{
+		"name":      "map",
+		"arguments": map[string]any{"query": "Alpha", "fields": "path,line"},
+	})
+	if text := toolText(t, fieldCall); text != cliFields || !strings.Contains(text, "symbols[1]{path,line,sig}:\n  alpha.go,2,func Alpha() {}") {
+		t.Fatalf("fields map mismatch:\n%s", text)
+	}
+}
+
 func TestPhaseChangeNotifiesOnceAndGrammarWarns(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

@@ -22,6 +22,12 @@ classDiagram
     +grammar string
     +errors int
     +partial bool
+    +loadMs int64
+    +walkMs int64
+    +trigramMs int64
+    +symbolMs int64
+    +saveMs int64
+    +indexBytes int64
   }
   class Change {
     +rel string
@@ -131,7 +137,7 @@ sequenceDiagram
 
 If a snapshot loaded and the stored hash still matches, that file is not read again. Its trigrams and symbols are kept. A hash miss, a new path, or a path missing from the snapshot is indexed. Paths present in the snapshot and absent on disk are deleted from the store before the trigram swap.
 
-A trigram error on one file increments `errors`, drops that file's postings and symbols, and leaves the file in the list. The daemon stays up. A symbol error does the same for symbols only. The trigrams already written for that file stay.
+A trigram error on one file increments `errors`, logs an `ERROR` line to `<root>/.context-engine/daemon.log`, drops that file's postings and symbols, and leaves the file in the list. The daemon stays up. A symbol error does the same for symbols only. The trigrams already written for that file stay. `<root>/.context-engine/daemon.log` also records per-phase timings and snapshot payload byte sizes (`files.gob`) alongside record counts.
 
 The symbol pass does not start until every parseable file has been through the trigram pass. Languages whose parser is already cached are extracted immediately. A language still downloading waits. Other languages do not wait for it. When the download fails, that language uses the regex outline from [symbol graph](05-symbols.md) and the status message says the grammar is unavailable.
 

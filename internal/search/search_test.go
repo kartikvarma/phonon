@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -236,5 +237,62 @@ func writeFile(t *testing.T, root, rel, body string) {
 	}
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func BenchmarkTrigrams(b *testing.B) {
+	sample := []byte(strings.Repeat("func HandleRequest(ctx context.Context, req *Request) error { return nil }\n", 500))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = Trigrams(sample)
+	}
+}
+
+func TestConfirmBytesFastRejectZeroAllocs(t *testing.T) {
+	body := []byte(strings.Repeat("abx xcd abc bcd\n", 200))
+	hay := make([]byte, len(body))
+	copy(hay, body)
+	foldBytes(hay)
+	file := store.FileRecord{ID: 1, Path: "a.go"}
+	opts := Opts{Query: "abcd", MaxPerFile: 50}
+	needle := []byte("abcd")
+
+	allocs := testing.AllocsPerRun(20, func() {
+		hits := confirmBytes(file, body, hay, opts, needle, nil)
+		if len(hits) != 0 {
+			t.Fatalf("unexpected hits: %+v", hits)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs on fast reject, got %v", allocs)
+	}
+
+	root := t.TempDir()
+	writeFile(t, root, "fp.go", string(body))
+	writeFile(t, root, "hit.go", "package a\nvar x = abcd\n")
+	view := indexed(t, root, "fp.go", "hit.go")
+	res, err := Search(context.Background(), root, view, Opts{Query: "abcd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].Path != "hit.go" {
+		t.Fatalf("got %+v", res.Hits)
+	}
+}
+
+func BenchmarkConfirmBytesFastReject(b *testing.B) {
+	body := []byte(strings.Repeat("abx xcd abc bcd\n", 500))
+	hay := make([]byte, len(body))
+	copy(hay, body)
+	foldBytes(hay)
+	file := store.FileRecord{ID: 1, Path: "a.go"}
+	opts := Opts{Query: "abcd", MaxPerFile: 50}
+	needle := []byte("abcd")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if hits := confirmBytes(file, body, hay, opts, needle, nil); len(hits) != 0 {
+			b.Fatal(hits)
+		}
 	}
 }

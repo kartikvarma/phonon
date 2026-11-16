@@ -69,3 +69,35 @@ slices:
         title: Agent skill and MCP install
         status: done
         path: changes/context-engine/t11-agent-install.md
+  - id: fast-index
+    status: done
+    interfaces: [TrigramIndex, Index, Store, Searcher, QueryMap]
+    tasks:
+      - id: t12
+        title: Flat trigram extraction and single-pass posting swap
+        status: done
+        path: changes/context-engine/t12-flat-trigrams-and-swap.md
+      - id: t13
+        title: Single-read parallel build and mtime fast-skip guard
+        status: done
+        path: changes/context-engine/t13-single-read-parallel-build.md
+      - id: t14
+        title: Worker buffer reuse, zero-alloc fast reject, and CGo parser pooling
+        status: done
+        path: changes/context-engine/t14-worker-buffers-and-pooling.md
+      - id: t15
+        title: Map file and line fields
+        status: done
+        path: changes/context-engine/t15-map-fields.md
+  - id: mmap-store
+    status: done
+    interfaces: [Store, MmapBase, Bitset]
+    tasks:
+      - id: t16
+        title: Flat binary snapshot codec v2 and unix.Mmap zero-copy postings
+        status: done
+        path: changes/context-engine/t16-binary-snapshot-mmap.md
+      - id: t17
+        title: LSM dirty overlay for O(1) incremental watch swaps
+        status: done
+        path: changes/context-engine/t17-lsm-dirty-overlay.md

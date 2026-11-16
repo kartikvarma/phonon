@@ -19,6 +19,7 @@ classDiagram
     +id uint32
     +path string
     +size int64
+    +mtime int64
     +hash bytes
     +trigrammed bool
     +symbolled bool
@@ -73,6 +74,7 @@ classDiagram
   class Store {
     +Load(dir) bool
     +Save(dir)
+    +Close()
     +PublishFiles(files)
     +Swap(update)
     +View() Snapshot
@@ -109,9 +111,11 @@ sequenceDiagram
   end
 ```
 
-The manifest field `version` is the integer `1`. A different version, a truncated file, or a hash mismatch between the manifest and the payload causes `Load` to return false and leave memory empty. `Save` writes a temporary directory beside the snapshot and renames it into place after the payload is flushed, so a crash does not leave a half-written version `1` directory that would load.
+The manifest `manifest.gob` keeps `version` `1` with `PayloadSHA256` and `phase`. A different version, a truncated file, or a hash mismatch between the manifest and `files.gob` causes `Load` to return false and leave memory empty. `Save` writes a temporary directory beside the snapshot and renames it into place after the payload is flushed, so a crash does not leave a half-written directory that would load.
 
-Encoding is `encoding/gob` of the four record slices plus the manifest. Gob layout is allowed to change only together with a version bump. On a version bump the daemon rebuilds from the worktree.
+`manifest.gob` uses `encoding/gob`. The payload `files.gob` uses binary format v2 (`CTXENG\x00\x02` header, deduplicated string arena, fixed-stride file/symbol/edge/trigram tables, and LEB128 delta-varint posting lists). `Load` maps `files.gob` read-only via `unix.Mmap`, verifies its SHA-256 and section bounds, and serves `Snapshot.PostingIDs(gram)` lazily when the trigram table exceeds 4096 entries (while materializing `Snapshot.Postings` for small snapshots).
+
+On mmap-backed snapshots, `Store.Swap` records invalidated base file IDs in an immutable copy-on-write `Bitset` and merges updated file trigrams into an in-memory `delta` map without decoding untouched base postings. `Save` compacts `(base \ deleted) ∪ delta` back into a clean binary v2 payload and swaps large or overlay snapshots to the fresh mapping.
 
 `Save` runs when the phase first becomes `symbols`, so a restart can load trigrams without repeating the text pass. It runs again after symbol batches and other incremental swaps, coalesced to at most once every 2 seconds, and on shutdown from `symbols` or `ready`. A failed save increments the indexer error counter and leaves the in-memory snapshot in place. A snapshot loaded during `symbols` resumes symbol extraction for files that are not `symbolled`.
 
