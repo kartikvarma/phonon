@@ -2,7 +2,7 @@ version: 1
 id: context-engine
 title: Context engine
 kind: new-repo
-status: done
+status: in_progress
 pr_policy: one_slice_one_pr
 slices:
   - id: find
@@ -61,3 +61,11 @@ slices:
         title: Stdio MCP with TOON tool results
         status: done
         path: changes/context-engine/t10-mcp.md
+  - id: agent-install
+    status: review
+    interfaces: [AgentSkill, AgentMCP]
+    tasks:
+      - id: t11
+        title: Agent skill and MCP install
+        status: done
+        path: changes/context-engine/t11-agent-install.md

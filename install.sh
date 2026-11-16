@@ -10,6 +10,10 @@
 #
 # BINDIR overrides the destination. CONTEXT_ENGINE_REF overrides the git branch.
 # CONTEXT_ENGINE_TAGS=notreesitter skips the C compiler and the grammar download.
+# CONTEXT_ENGINE_AGENT=skill|mcp|both|skip chooses how agents connect.
+#   skill (recommended) is the default when a terminal is available.
+# CONTEXT_ENGINE_HOSTS=claude,codex,pi,opencode,grok,copilot limits which agents.
+# CONTEXT_ENGINE_ROOT is the worktree registered for MCP. Default is the current directory.
 set -eu
 
 repo="kartikvarma/context-engine"
@@ -74,3 +78,5 @@ case ":${PATH}:" in
 *":${bindir}:"*) ;;
 *) printf 'install.sh: add %s to PATH\n' "$bindir" >&2 ;;
 esac
+
+CONTEXT_ENGINE_BIN="$dest" bash "$src/context-engine/install-agents.sh" "$src/context-engine/skills/context-engine"
