@@ -15,22 +15,11 @@ This repository reimplements that behavior. It does not import or copy the px0 s
 
 ## Install
 
-The program is on the `dev` branch. `main` is the design baseline and does not contain the engine.
-
-The repository is private, so GitHub will not serve this script to an anonymous `curl`. After `gh auth login`:
-
 ```sh
-curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
-  https://raw.githubusercontent.com/kartikvarma/context-engine/dev/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/kartikvarma/context-engine/main/install.sh | bash
 ```
 
-When the repository is public, the token header is unnecessary:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/kartikvarma/context-engine/dev/install.sh | bash
-```
-
-The script clones `dev`, builds the `ace` binary, and puts it in `~/.local/bin`. It needs Git and Go 1.26 or newer. A C compiler (`cc`, `gcc`, or `clang`) builds the tree-sitter path. Without one, or with `CONTEXT_ENGINE_TAGS=notreesitter`, symbols come from the line outline. `BINDIR` changes the destination. `CONTEXT_ENGINE_REF` changes the branch.
+The script clones the repository (`dev` by default; set `CONTEXT_ENGINE_REF=main` for `main`), builds the `ace` binary, and puts it in `~/.local/bin`. It needs Git and Go 1.26 or newer. A C compiler (`cc`, `gcc`, or `clang`) builds the tree-sitter path. Without one, or with `CONTEXT_ENGINE_TAGS=notreesitter`, symbols come from the line outline. `BINDIR` changes the destination. `CONTEXT_ENGINE_REF` changes the branch.
 
 It then asks how agents should use the engine. The recommended answer is a skill, which tells the agent to run `ace` in the current worktree. The other answer is MCP, which registers `ace mcp --root` for one worktree. The question is read from the terminal, because `curl | bash` has already taken standard input. Without a terminal, set `CONTEXT_ENGINE_AGENT` to `skill`, `mcp`, `both`, or `skip`. `CONTEXT_ENGINE_HOSTS` picks from `claude`, `codex`, `pi`, `opencode`, `grok`, and `copilot` (Copilot CLI is the GitHub agent). `CONTEXT_ENGINE_ROOT` is the MCP worktree and defaults to the current directory.
 
