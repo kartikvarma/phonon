@@ -7,6 +7,7 @@
 # CONTEXT_ENGINE_AGENT=skill|mcp|both|skip
 #   skill (recommended) copies the skill. mcp writes a per-worktree server.
 # CONTEXT_ENGINE_HOSTS=claude,codex,pi,opencode,grok,copilot
+# CONTEXT_ENGINE_BIN   binary name or path in MCP entries (default: ace)
 # CONTEXT_ENGINE_ROOT is the worktree for MCP. Default is the current directory.
 # With no terminal and no CONTEXT_ENGINE_AGENT, this exits 0 and changes nothing.
 set -eu
@@ -165,7 +166,7 @@ install_skill() {
 
 install_mcp() {
 	command -v python3 >/dev/null 2>&1 || die "python3 is required to write MCP config"
-	bin=${CONTEXT_ENGINE_BIN:-context-engine}
+	bin=${CONTEXT_ENGINE_BIN:-ace}
 	root=${CONTEXT_ENGINE_ROOT:-$PWD}
 	root=$(cd "$root" && pwd -P) || die "root is not a directory"
 	if [ "$root" = / ]; then
@@ -289,19 +290,19 @@ root = sys.argv[1]
 mcp = json.load(open(root + "/.mcp.json"))
 entry = mcp["mcpServers"]["context-engine"]
 assert entry["type"] == "stdio"
-assert entry["command"] == "context-engine"
+assert entry["command"] == "ace"
 assert entry["args"] == ["mcp", "--root", root]
 assert mcp["mcpServers"]["other"]["command"] == "true"
 pi = json.load(open(root + "/.pi/mcp.json"))
 assert pi["mcpServers"]["context-engine"]["args"][2] == root
 op = json.load(open(root + "/opencode.json"))
 assert op["mcp"]["other"]["command"] == ["true"]
-assert op["mcp"]["context-engine"]["command"] == ["context-engine", "mcp", "--root", root]
+assert op["mcp"]["context-engine"]["command"] == ["ace", "mcp", "--root", root]
 assert op["mcp"]["context-engine"]["enabled"] is True
 PY
 	test "$(grep -c '\[mcp_servers.context-engine\]' "$proj/.codex/config.toml")" = 1
 	grep -q 'model = "x"' "$proj/.codex/config.toml"
-	grep -q 'command = "context-engine"' "$proj/.codex/config.toml"
+	grep -q 'command = "ace"' "$proj/.codex/config.toml"
 	if grep -q '^enabled' "$proj/.codex/config.toml"; then
 		die "codex config gained enabled"
 	fi

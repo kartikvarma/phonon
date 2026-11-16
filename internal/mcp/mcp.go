@@ -218,7 +218,7 @@ func render(name string, resp query.Response, args toolArgs) string {
 	case "callers":
 		return query.FormatCallers(resp, args.Query, fields)
 	case "map":
-		return query.FormatMap(resp)
+		return query.FormatMap(resp, fields...)
 	default:
 		return query.FormatStatus("", resp)
 	}

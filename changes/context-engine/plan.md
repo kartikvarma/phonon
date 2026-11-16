@@ -18,6 +18,8 @@ A slice is demonstrable from the CLI before the next slice exists. Commits insid
 | 3 | symbols | into `dev` | `define`, `callers`, `map` | find |
 | 4 | mcp | into `dev` | the same operations over stdio, tool text in TOON | find, search, symbols |
 | 5 | agent-install | into `dev` | install-time skill or per-worktree MCP | mcp |
+| 6 | fast-index | into `dev` | fast cold indexing, zero-alloc search fast-reject, `map --fields` | symbols |
+| 7 | mmap-store | into `dev` | binary v2 snapshot, `unix.Mmap` postings, LSM dirty overlay | fast-index |
 
 Search does not wait on symbols. The `def` column in search results becomes meaningful in the symbols slice. The on-disk snapshot grows with each slice: file records, then trigram postings, then symbols and edges.
 
@@ -66,3 +68,23 @@ Ask at install time whether agents should run the CLI through a skill or call th
 | Task | Owns | File |
 |---|---|---|
 | t11 | `AgentSkill`, `AgentMCP` | [t11-agent-install.md](t11-agent-install.md) |
+
+## fast-index
+
+Remove quadratic bottlenecks in cold indexing, reuse file buffers across search and tree-sitter workers, guard unchanged files with nanosecond mtime, and expose optional `path,line,kind,name,sig` columns on `map`.
+
+| Task | Owns | File |
+|---|---|---|
+| t12 | Flat `Trigrams`, single-pass `Store.Swap` | [t12-flat-trigrams-and-swap.md](t12-flat-trigrams-and-swap.md) |
+| t13 | `ScanMeta`, `ReadAndHash`, parallel `Build`, `Mtime` guard | [t13-single-read-parallel-build.md](t13-single-read-parallel-build.md) |
+| t14 | Search worker buffers, `Resolve`/`walkCalls` indexing, `Parser` pool | [t14-worker-buffers-and-pooling.md](t14-worker-buffers-and-pooling.md) |
+| t15 | `MapSymbols`, `map --fields` in CLI, MCP, and skill | [t15-map-fields.md](t15-map-fields.md) |
+
+## mmap-store
+
+Replace gob payload serialization with a flat binary v2 arena mapped with `unix.Mmap` and keep incremental watch updates fast with an immutable copy-on-write `Bitset` and `delta` overlay compacted on `Save`.
+
+| Task | Owns | File |
+|---|---|---|
+| t16 | Binary v2 codec (`CTXENG\x00\x02`), `unix.Mmap` reader, delta-varint postings | [t16-binary-snapshot-mmap.md](t16-binary-snapshot-mmap.md) |
+| t17 | `Bitset` + `delta` overlay, fast small-update `Store.Swap`, `Save` compaction | [t17-lsm-dirty-overlay.md](t17-lsm-dirty-overlay.md) |

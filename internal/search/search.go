@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"regexp/syntax"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -69,23 +70,28 @@ type InvalidQuery struct{ Reason string }
 
 func (e *InvalidQuery) Error() string { return e.Reason }
 
+func foldByte(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
 // Trigrams returns the sorted unique overlapping 3-byte windows of an ASCII-folded copy.
 func Trigrams(raw []byte) []uint32 {
 	if len(raw) < 3 {
 		return nil
 	}
-	folded := append([]byte(nil), raw...)
-	foldBytes(folded)
-	seen := make(map[uint32]struct{}, len(folded))
-	for i := 0; i+3 <= len(folded); i++ {
-		seen[pack(folded[i], folded[i+1], folded[i+2])] = struct{}{}
+	out := make([]uint32, len(raw)-2)
+	a := foldByte(raw[0])
+	b := foldByte(raw[1])
+	for i := 0; i+2 < len(raw); i++ {
+		c := foldByte(raw[i+2])
+		out[i] = pack(a, b, c)
+		a, b = b, c
 	}
-	out := make([]uint32, 0, len(seen))
-	for gram := range seen {
-		out = append(out, gram)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func pack(a, b, c byte) uint32 {
@@ -98,6 +104,18 @@ func foldBytes(b []byte) {
 			b[i] = c + ('a' - 'A')
 		}
 	}
+}
+
+func foldASCIIInto(dst, src []byte) []byte {
+	if cap(dst) < len(src) {
+		dst = make([]byte, len(src))
+	} else {
+		dst = dst[:len(src)]
+	}
+	for i, c := range src {
+		dst[i] = foldByte(c)
+	}
+	return dst
 }
 
 func foldASCII(s string) string {
@@ -196,7 +214,7 @@ func candidates(view *store.Snapshot, grams []uint32, glob *regexp.Regexp, scann
 	if scanned {
 		files = append(files, view.Files...)
 	} else {
-		ids := intersect(view.Postings, grams)
+		ids := intersect(view, grams)
 		files = make([]store.FileRecord, 0, len(ids))
 		for _, id := range ids {
 			file, ok := byID[id]
@@ -225,14 +243,14 @@ func candidates(view *store.Snapshot, grams []uint32, glob *regexp.Regexp, scann
 	return out, false
 }
 
-func intersect(postings []store.Posting, grams []uint32) []uint32 {
+func intersect(view *store.Snapshot, grams []uint32) []uint32 {
 	if len(grams) == 0 {
 		return nil
 	}
 	var cur []uint32
 	for i, gram := range grams {
-		ids := findPosting(postings, gram)
-		if ids == nil {
+		ids := view.PostingIDs(gram)
+		if len(ids) == 0 {
 			return nil
 		}
 		if i == 0 {
@@ -245,14 +263,6 @@ func intersect(postings []store.Posting, grams []uint32) []uint32 {
 		}
 	}
 	return cur
-}
-
-func findPosting(postings []store.Posting, gram uint32) []uint32 {
-	i := sort.Search(len(postings), func(n int) bool { return postings[n].Trigram >= gram })
-	if i < len(postings) && postings[i].Trigram == gram {
-		return postings[i].FileIDs
-	}
-	return nil
 }
 
 func intersectSorted(a, b []uint32) []uint32 {
@@ -289,11 +299,20 @@ func confirmAll(ctx context.Context, root string, files []store.FileRecord, opts
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var rawBuf, foldBuf []byte
 			for file := range jobs {
 				if ctx.Err() != nil {
 					continue
 				}
-				got, err := confirmFile(root, file, opts, needle, re)
+				var got []Hit
+				var err error
+				got, rawBuf, foldBuf, err = confirmFile(root, file, opts, needle, re, rawBuf, foldBuf)
+				if cap(rawBuf) > maxLine {
+					rawBuf = nil
+				}
+				if cap(foldBuf) > maxLine {
+					foldBuf = nil
+				}
 				mu.Lock()
 				if err != nil && first == nil {
 					first = err
@@ -322,55 +341,103 @@ func confirmAll(ctx context.Context, root string, files []store.FileRecord, opts
 	return hits, first
 }
 
-func confirmFile(root string, file store.FileRecord, opts Opts, needle []byte, re *regexp.Regexp) ([]Hit, error) {
-	body, err := index.Contents(root, file.Path)
+func confirmFile(root string, file store.FileRecord, opts Opts, needle []byte, re *regexp.Regexp, rawBuf, foldBuf []byte) ([]Hit, []byte, []byte, error) {
+	body, err := index.ReadInto(root, file.Path, rawBuf)
 	if err != nil {
-		return nil, nil
+		return nil, rawBuf, foldBuf, nil
 	}
-	text := strings.Split(string(body), "\n")
-	if len(text) > 0 && text[len(text)-1] == "" {
-		text = text[:len(text)-1]
+	rawBuf = body
+	if len(body) == 0 {
+		return nil, rawBuf, foldBuf, nil
 	}
-	var hits []Hit
-	for n, line := range text {
-		if len(line) > maxLine {
-			continue
+	var hay []byte
+	if re == nil {
+		if opts.CaseSensitive {
+			hay = body
+		} else {
+			foldBuf = foldASCIIInto(foldBuf, body)
+			hay = foldBuf
 		}
-		for _, span := range matchLine(line, opts, needle, re) {
-			if len(hits) >= opts.MaxPerFile {
-				return hits, nil
-			}
-			pre, mid, post, cut := snippet(line, span[0], span[1])
-			hit := Hit{
-				Path: file.Path, Line: n + 1, Pre: pre, Mid: mid, Post: post,
-				Start: span[0], Cut: cut, Runes: utf8.RuneCountInString(line),
-			}
-			if !opts.Regex && symbols.DeclLine(file.Path, line, opts.Query) {
-				hit.Def = true
-			}
-			if file.Symbolled {
-				hit.SymbolID = symbols.Enclosing(opts.Symbols, file.ID, n+1)
-			}
-			hits = append(hits, hit)
+		if len(needle) > 0 && bytes.Index(hay, needle) < 0 {
+			return nil, rawBuf, foldBuf, nil
 		}
 	}
-	return hits, nil
+	return confirmBytes(file, body, hay, opts, needle, re), rawBuf, foldBuf, nil
 }
 
-func matchLine(line string, opts Opts, needle []byte, re *regexp.Regexp) [][2]int {
+func confirmBytes(file store.FileRecord, body, hay []byte, opts Opts, needle []byte, re *regexp.Regexp) []Hit {
+	if len(body) == 0 {
+		return nil
+	}
+	if re == nil && len(needle) > 0 && bytes.Index(hay, needle) < 0 {
+		return nil
+	}
+	scan := body
+	if scan[len(scan)-1] == '\n' {
+		scan = scan[:len(scan)-1]
+	}
+	var hits []Hit
+	off := 0
+	for n := 0; ; n++ {
+		idx := bytes.IndexByte(scan, '\n')
+		var lineBytes []byte
+		last := idx < 0
+		if last {
+			lineBytes = scan
+		} else {
+			lineBytes = scan[:idx]
+			scan = scan[idx+1:]
+		}
+		if len(lineBytes) <= maxLine {
+			var hayLine []byte
+			if hay != nil {
+				hayLine = hay[off : off+len(lineBytes)]
+			}
+			var spans [][2]int
+			if re != nil {
+				if re.Match(lineBytes) {
+					spans = matchLineBytes(lineBytes, hayLine, opts, needle, re)
+				}
+			} else if len(needle) == 0 || bytes.Index(hayLine, needle) >= 0 {
+				spans = matchLineBytes(lineBytes, hayLine, opts, needle, re)
+			}
+			if len(spans) > 0 {
+				line := string(lineBytes)
+				for _, span := range spans {
+					if len(hits) >= opts.MaxPerFile {
+						return hits
+					}
+					pre, mid, post, cut := snippet(line, span[0], span[1])
+					hit := Hit{
+						Path: file.Path, Line: n + 1, Pre: pre, Mid: mid, Post: post,
+						Start: span[0], Cut: cut, Runes: utf8.RuneCountInString(line),
+					}
+					if !opts.Regex && symbols.DeclLine(file.Path, line, opts.Query) {
+						hit.Def = true
+					}
+					if file.Symbolled {
+						hit.SymbolID = symbols.Enclosing(opts.Symbols, file.ID, n+1)
+					}
+					hits = append(hits, hit)
+				}
+			}
+		}
+		if last {
+			break
+		}
+		off += len(lineBytes) + 1
+	}
+	return hits
+}
+
+func matchLineBytes(line, hay []byte, opts Opts, needle []byte, re *regexp.Regexp) [][2]int {
 	if re != nil {
-		idx := re.FindAllStringIndex(line, -1)
+		idx := re.FindAllIndex(line, -1)
 		out := make([][2]int, 0, len(idx))
 		for _, span := range idx {
 			out = append(out, [2]int{span[0], span[1]})
 		}
 		return out
-	}
-	var hay []byte
-	if opts.CaseSensitive {
-		hay = []byte(line)
-	} else {
-		hay = []byte(foldASCII(line))
 	}
 	var out [][2]int
 	off := 0
@@ -381,7 +448,7 @@ func matchLine(line string, opts Opts, needle []byte, re *regexp.Regexp) [][2]in
 		}
 		start := off + rel
 		end := start + len(needle)
-		if !opts.Word || wordBounded(line, start, end) {
+		if !opts.Word || wordBoundedBytes(line, start, end) {
 			out = append(out, [2]int{start, end})
 			off = end
 		} else {
@@ -394,7 +461,7 @@ func matchLine(line string, opts Opts, needle []byte, re *regexp.Regexp) [][2]in
 	return out
 }
 
-func wordBounded(line string, start, end int) bool {
+func wordBoundedBytes(line []byte, start, end int) bool {
 	if start > 0 && wordByte(line[start-1]) {
 		return false
 	}

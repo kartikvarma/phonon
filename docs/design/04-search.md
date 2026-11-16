@@ -51,7 +51,7 @@ The indexer passes the raw file bytes. The search component ASCII-folds a scratc
 
 A literal query shorter than 3 bytes has no trigram. It sets `scanned` and uses the worker pool.
 
-A literal of length 3 or more is folded the same way when `caseSensitive` is false. Each overlapping trigram is looked up. The candidate set is the intersection of those posting lists, further limited by the glob. Intersection is empty means there are no hits and no file is read.
+A literal of length 3 or more is folded the same way when `caseSensitive` is false. Each overlapping trigram is looked up via `Snapshot.PostingIDs(gram)`. The candidate set is the intersection of those posting lists, further limited by the glob. Intersection is empty means there are no hits and no file is read.
 
 ```mermaid
 sequenceDiagram
@@ -69,7 +69,7 @@ sequenceDiagram
   Search-->>Query: ranked hits
 ```
 
-Confirmation folds the file with the same ASCII map when the query is case-insensitive, finds the byte ranges with `bytes.Index`, and maps those indexes back onto the original bytes. The fold does not change length, so the indexes are the original indexes. Case-sensitive confirmation searches the original bytes.
+Confirmation folds the file into a reusable worker buffer with the same ASCII map when the query is case-insensitive, fast-rejects whole buffers with `bytes.Index`, and scans lines with `bytes.IndexByte` without allocating per-line strings unless a line matches. The fold does not change length, so the indexes are the original indexes. Case-sensitive confirmation searches the original bytes directly.
 
 A posting intersection can include a file whose trigrams are present but not consecutive. Confirmation drops that file.
 
@@ -101,13 +101,13 @@ sequenceDiagram
   loop until cap or done
     Pool->>Disk: read into worker buffer
     Disk-->>Pool: bytes
-    Pool->>Pool: reject with bytes.Contains or run regexp
+    Pool->>Pool: reject with bytes.Index or run regexp
     Pool->>Pool: snip matching lines
   end
   Pool-->>Search: hits
 ```
 
-The fast reject runs only for literals: `bytes.Contains` on the folded or original buffer before any line split. A miss does not allocate a line.
+The fast reject runs only for literals: `bytes.Index` on the folded or original buffer before any line split. A miss does not allocate a line.
 
 ## Snippets
 

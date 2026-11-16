@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install context-engine from the dev branch into ~/.local/bin.
+# Install ace (context-engine) from the dev branch into ~/.local/bin.
 #
 # Private repo (after `gh auth login`):
 #   curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
@@ -65,7 +65,7 @@ else
 fi
 
 mkdir -p "$bindir"
-dest="${bindir}/context-engine"
+dest="${bindir}/ace"
 if [ -n "$tags" ]; then
 	(cd "$src/context-engine" && go build -tags "$tags" -o "$dest" ./cmd/context-engine)
 else

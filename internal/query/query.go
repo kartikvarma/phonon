@@ -73,6 +73,12 @@ type Status struct {
 	Grammar        string `json:"grammar"`
 	Errors         int    `json:"errors,omitempty"`
 	Partial        bool   `json:"partial"`
+	LoadMs         int64  `json:"loadMs,omitempty"`
+	WalkMs         int64  `json:"walkMs,omitempty"`
+	TrigramMs      int64  `json:"trigramMs,omitempty"`
+	SymbolMs       int64  `json:"symbolMs,omitempty"`
+	SaveMs         int64  `json:"saveMs,omitempty"`
+	IndexBytes     int64  `json:"indexBytes,omitempty"`
 }
 
 // Error is a failed operation.
@@ -231,7 +237,7 @@ func FormatFind(resp Response, fields []string) string {
 	fmt.Fprintf(&b, "count: %d\n", len(resp.Hits))
 	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
 	b.WriteString(table("hits", cols, rows))
-	b.WriteString(list("help", []string{"Run `context-engine search <query>`"}))
+	b.WriteString(list("help", []string{"Run `ace search <query>`"}))
 	return b.String()
 }
 
@@ -283,7 +289,7 @@ func FormatSearch(resp Response, full bool, fields []string) string {
 	fmt.Fprintf(&b, "scanned: %t\n", resp.Scanned)
 	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
 	b.WriteString(table("hits", cols, rows))
-	b.WriteString(list("help", []string{"Run `context-engine search <query> --glob <pattern>`"}))
+	b.WriteString(list("help", []string{"Run `ace search <query> --glob <pattern>`"}))
 	return b.String()
 }
 
@@ -313,12 +319,12 @@ func FormatDefine(resp Response, name string, fields []string) string {
 	if len(resp.Ambiguous) > 0 {
 		b.WriteString("count: 0\n")
 		b.WriteString(table("ambiguous", []string{"path", "line", "kind", "name"}, refRows(resp.Ambiguous, "path", "line", "kind", "name")))
-		b.WriteString(list("help", []string{"Run `context-engine callers " + name + " --path <path> --line <line>`"}))
+		b.WriteString(list("help", []string{"Run `ace callers " + name + " --path <path> --line <line>`"}))
 		return b.String()
 	}
 	fmt.Fprintf(&b, "count: %d\n", len(resp.Symbols))
 	b.WriteString(table("symbols", cols, rowsOf(resp.Symbols)))
-	b.WriteString(list("help", []string{"Run `context-engine callers " + name + "`"}))
+	b.WriteString(list("help", []string{"Run `ace callers " + name + "`"}))
 	return b.String()
 }
 
@@ -360,21 +366,40 @@ func FormatCallers(resp Response, name string, fields []string) string {
 	if len(resp.Ambiguous) > 0 {
 		b.WriteString("count: 0\n")
 		b.WriteString(table("ambiguous", []string{"path", "line", "kind", "name"}, refRows(resp.Ambiguous, "path", "line", "kind", "name")))
-		b.WriteString(list("help", []string{"Run `context-engine callers " + name + " --path <path> --line <line>`"}))
+		b.WriteString(list("help", []string{"Run `ace callers " + name + " --path <path> --line <line>`"}))
 		return b.String()
 	}
 	fmt.Fprintf(&b, "count: %d\n", len(resp.Edges))
 	b.WriteString(table("edges", cols, refRows(resp.Edges, cols...)))
-	b.WriteString(list("help", []string{"Run `context-engine define <name>`"}))
+	b.WriteString(list("help", []string{"Run `ace define <name>`"}))
 	return b.String()
 }
 
-// FormatMap renders one signature per row.
-func FormatMap(resp Response) string {
+// FormatMap renders one signature per row, or a symbol table when fields are requested.
+func FormatMap(resp Response, fields ...string) string {
 	var b strings.Builder
 	b.WriteString(header(resp))
-	b.WriteString(list("lines", resp.Lines))
+	if len(fields) == 0 {
+		b.WriteString(list("lines", resp.Lines))
+		return b.String()
+	}
+	cols := mapCols(fields)
+	b.WriteString(table("symbols", cols, refRows(resp.Symbols, cols...)))
 	return b.String()
+}
+
+func mapCols(fields []string) []string {
+	want := map[string]bool{}
+	for _, field := range fields {
+		want[field] = true
+	}
+	var cols []string
+	for _, col := range []string{"path", "line", "kind", "name"} {
+		if want[col] {
+			cols = append(cols, col)
+		}
+	}
+	return append(cols, "sig")
 }
 
 // FormatStatus renders the no-argument and status views.
@@ -386,9 +411,9 @@ func FormatStatus(bin string, resp Response) string {
 	}
 	b.WriteString(header(resp))
 	b.WriteString(list("help", []string{
-		"Run `context-engine find <query>`",
-		"Run `context-engine search <query>`",
-		"Run `context-engine --help`",
+		"Run `ace find <query>`",
+		"Run `ace search <query>`",
+		"Run `ace --help`",
 	}))
 	return b.String()
 }

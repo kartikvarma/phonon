@@ -2,6 +2,7 @@
 .context-engine/
 
 # Local build output
+/ace
 /context-engine
 *.exe
 *.test
