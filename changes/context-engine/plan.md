@@ -17,6 +17,7 @@ A slice is demonstrable from the CLI before the next slice exists. Commits insid
 | 2 | search | into `dev` | `context-engine search` | find |
 | 3 | symbols | into `dev` | `define`, `callers`, `map` | find |
 | 4 | mcp | into `dev` | the same operations over stdio, tool text in TOON | find, search, symbols |
+| 5 | agent-install | into `dev` | install-time skill or per-worktree MCP | mcp |
 
 Search does not wait on symbols. The `def` column in search results becomes meaningful in the symbols slice. The on-disk snapshot grows with each slice: file records, then trigram postings, then symbols and edges.
 
@@ -57,3 +58,11 @@ Forward the six operations over MCP stdio. The tool-result text is the same TOON
 | Task | Owns | File |
 |---|---|---|
 | t10 | `MCPServer` | [t10-mcp.md](t10-mcp.md) |
+
+## agent-install
+
+Ask at install time whether agents should run the CLI through a skill or call the stdio server. The skill is the recommendation. MCP is registered for one worktree.
+
+| Task | Owns | File |
+|---|---|---|
+| t11 | `AgentSkill`, `AgentMCP` | [t11-agent-install.md](t11-agent-install.md) |
