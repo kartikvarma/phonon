@@ -11,8 +11,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"context-engine/internal/fuzzy"
-	"context-engine/internal/store"
+	"phonon/internal/fuzzy"
+	"phonon/internal/store"
 )
 
 // ID packs a file id and a local id. Local 0 is the file container.

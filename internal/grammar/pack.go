@@ -13,7 +13,7 @@ import (
 	tree_sitter "github.com/tree-sitter/go-tree-sitter"
 	tspack "github.com/xberg-io/tree-sitter-language-pack/packages/go"
 
-	"context-engine/internal/symbols"
+	"phonon/internal/symbols"
 )
 
 // Pack downloads only the languages whose extensions appear and caches them

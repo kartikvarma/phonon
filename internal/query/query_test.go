@@ -13,7 +13,7 @@ func TestEnsureDoesNotFollowStateDirSymlink(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(outside, "daemon.pid"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(root, ".context-engine")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(root, ".phonon")); err != nil {
 		t.Fatal(err)
 	}
 	_, err := Call(root, Request{Op: "status"})

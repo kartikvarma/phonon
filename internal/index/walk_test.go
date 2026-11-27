@@ -29,7 +29,7 @@ func TestWalkIgnoreSymlinkOversizedAndBinary(t *testing.T) {
 	write("secret/keep.txt", "hidden")
 	write("secret/other.txt", "hidden")
 	write("visible.txt", "yes")
-	write(".context-engine/daemon.sock", "nope")
+	write(".phonon/daemon.sock", "nope")
 	write(".git/config", "nope")
 	write(".hg/store", "nope")
 	write(".svn/entries", "nope")
@@ -102,7 +102,7 @@ func TestWalkIgnoreSymlinkOversizedAndBinary(t *testing.T) {
 		"secret/other.txt",
 		"link.txt",
 		"linked-dir",
-		".context-engine/daemon.sock",
+		".phonon/daemon.sock",
 		".git/config",
 		".hg/store",
 		".svn/entries",

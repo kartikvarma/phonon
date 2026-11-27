@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"context-engine/internal/cli"
+	"phonon/internal/cli"
 )
 
 func main() {

@@ -1,56 +1,56 @@
 # Development
 
-Local build, test, and manual verification workflow for `ace` (`cmd/context-engine`).
+Local build, test, and manual verification workflow for `phonon` (`cmd/phonon`).
 
 ## Build and local install
 
-Build and install `ace` directly to `~/.local/bin/ace` (the default destination used by `install.sh`):
+Build and install `phonon` directly to `~/.local/bin/phonon` (the default destination used by `install.sh`):
 
 ```sh
 mkdir -p ~/.local/bin
-go build -o ~/.local/bin/ace ./cmd/context-engine
+go build -o ~/.local/bin/phonon ./cmd/phonon
 ```
 
-If you already built `./ace` in the repository root, copy it into place:
+If you already built `./phonon` in the repository root, copy it into place:
 
 ```sh
 mkdir -p ~/.local/bin
-cp ./ace ~/.local/bin/ace
+cp ./phonon ~/.local/bin/phonon
 ```
 
-Alternatively, build into `./bin/ace` or `./ace` (`/bin/` and `/ace` are both gitignored in `.gitignore`):
+Alternatively, build into `./bin/phonon` or `./phonon` (`/bin/` and `/phonon` are both gitignored in `.gitignore`):
 
 ```sh
-go build -o ./bin/ace ./cmd/context-engine
+go build -o ./bin/phonon ./cmd/phonon
 ```
 
 To build the regex-only path without cgo/tree-sitter:
 
 ```sh
-go build -tags notreesitter -o ~/.local/bin/ace ./cmd/context-engine
+go build -tags notreesitter -o ~/.local/bin/phonon ./cmd/phonon
 ```
 
 Ensure `~/.local/bin` is on your `PATH`.
 
 ## Manual testing
 
-Once `~/.local/bin/ace` is in place, run commands from any worktree (or pass `--root <path>`):
+Once `~/.local/bin/phonon` is in place, run commands from any worktree (or pass `--root <path>`):
 
 ```sh
-ace status
-ace find cli
-ace search "runStatus"
-ace define Run
-ace callers Run
-ace map
+phonon status
+phonon find cli
+phonon search "runStatus"
+phonon define Run
+phonon callers Run
+phonon map
 ```
 
 ### Restarting the daemon after a rebuild
 
-`ace` spawns a resident background daemon per worktree (`<root>/.context-engine/daemon.pid`). When you replace the `ace` binary with a new build, stop any running daemon first so the next query spawns the updated binary:
+`phonon` spawns a resident background daemon per worktree (`<root>/.phonon/daemon.pid`). When you replace the `phonon` binary with a new build, stop any running daemon first so the next query spawns the updated binary:
 
 ```sh
-kill $(cat .context-engine/daemon.pid) 2>/dev/null || pkill -f "ace daemon"
+kill $(cat .phonon/daemon.pid) 2>/dev/null || pkill -f "phonon daemon"
 ```
 
 ## Automated tests

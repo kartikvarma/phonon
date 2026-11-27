@@ -18,13 +18,13 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"golang.org/x/sys/unix"
 
-	"context-engine/internal/fuzzy"
-	"context-engine/internal/grammar"
-	"context-engine/internal/index"
-	"context-engine/internal/query"
-	"context-engine/internal/search"
-	"context-engine/internal/store"
-	"context-engine/internal/symbols"
+	"phonon/internal/fuzzy"
+	"phonon/internal/grammar"
+	"phonon/internal/index"
+	"phonon/internal/query"
+	"phonon/internal/search"
+	"phonon/internal/store"
+	"phonon/internal/symbols"
 )
 
 const defaultWait = 30 * time.Second
@@ -85,7 +85,7 @@ func New(root string) (*Daemon, error) {
 	}, nil
 }
 
-// Serve listens on <root>/.context-engine/daemon.sock and builds the file list.
+// Serve listens on <root>/.phonon/daemon.sock and builds the file list.
 // It returns after ctx is cancelled. The socket is removed on the way out.
 func Serve(ctx context.Context, root string) error {
 	d, err := New(root)
@@ -106,7 +106,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	if err := unix.Unlinkat(dirfd, "daemon.sock", 0); err != nil && err != unix.ENOENT {
 		return err
 	}
-	dir := filepath.Join(d.root, ".context-engine")
+	dir := filepath.Join(d.root, ".phonon")
 	if err := stateDirMatches(dirFile, dir); err != nil {
 		return err
 	}
@@ -1143,7 +1143,7 @@ func split(rel string) []string {
 }
 
 func ensureStateDir(root string) (string, error) {
-	dir := filepath.Join(root, ".context-engine")
+	dir := filepath.Join(root, ".phonon")
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -1155,7 +1155,7 @@ func ensureStateDir(root string) (string, error) {
 		return dir, nil
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", fmt.Errorf(".context-engine is a symlink")
+		return "", fmt.Errorf(".phonon is a symlink")
 	}
 	return dir, nil
 }
@@ -1191,7 +1191,7 @@ func stateDirMatches(f *os.File, dir string) error {
 		return err
 	}
 	if lst.Mode()&os.ModeSymlink != 0 || !os.SameFile(st, lst) {
-		return fmt.Errorf(".context-engine is a symlink")
+		return fmt.Errorf(".phonon is a symlink")
 	}
 	return nil
 }

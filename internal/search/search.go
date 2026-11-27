@@ -13,10 +13,10 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"context-engine/internal/fuzzy"
-	"context-engine/internal/index"
-	"context-engine/internal/store"
-	"context-engine/internal/symbols"
+	"phonon/internal/fuzzy"
+	"phonon/internal/index"
+	"phonon/internal/store"
+	"phonon/internal/symbols"
 )
 
 const (

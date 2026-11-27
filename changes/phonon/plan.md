@@ -1,6 +1,6 @@
-# Plan: Context engine
+# Plan: Phonon
 
-- **id:** context-engine
+- **id:** phonon
 - **pr_policy:** one_slice_one_pr
 - **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`.
 - **design:** [docs/design.md](../../docs/design.md)
@@ -13,13 +13,14 @@ A slice is demonstrable from the CLI before the next slice exists. Commits insid
 
 | Order | Slice | Pull request | Demonstrates | Depends on |
 |---|---|---|---|---|
-| 1 | find | into `dev` | `context-engine find` and `status` | — |
-| 2 | search | into `dev` | `context-engine search` | find |
+| 1 | find | into `dev` | `phonon find` and `status` | — |
+| 2 | search | into `dev` | `phonon search` | find |
 | 3 | symbols | into `dev` | `define`, `callers`, `map` | find |
 | 4 | mcp | into `dev` | the same operations over stdio, tool text in TOON | find, search, symbols |
 | 5 | agent-install | into `dev` | install-time skill or per-worktree MCP | mcp |
 | 6 | fast-index | into `dev` | fast cold indexing, zero-alloc search fast-reject, `map --fields` | symbols |
 | 7 | mmap-store | into `dev` | binary v2 snapshot, `unix.Mmap` postings, LSM dirty overlay | fast-index |
+| 8 | rebrand | into `dev` | unified `phonon` binary, module, `.phonon/`, `PHONON_*` env vars | mmap-store |
 
 Search does not wait on symbols. The `def` column in search results becomes meaningful in the symbols slice. The on-disk snapshot grows with each slice: file records, then trigram postings, then symbols and edges.
 
@@ -86,5 +87,5 @@ Replace gob payload serialization with a flat binary v2 arena mapped with `unix.
 
 | Task | Owns | File |
 |---|---|---|
-| t16 | Binary v2 codec (`CTXENG\x00\x02`), `unix.Mmap` reader, delta-varint postings | [t16-binary-snapshot-mmap.md](t16-binary-snapshot-mmap.md) |
+| t16 | Binary v2 codec (`PHONON\x00\x02`), `unix.Mmap` reader, delta-varint postings | [t16-binary-snapshot-mmap.md](t16-binary-snapshot-mmap.md) |
 | t17 | `Bitset` + `delta` overlay, fast small-update `Store.Swap`, `Save` compaction | [t17-lsm-dirty-overlay.md](t17-lsm-dirty-overlay.md) |

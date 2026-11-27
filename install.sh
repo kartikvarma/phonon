@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Install ace (context-engine) from the dev branch into ~/.local/bin.
+# Install phonon from the dev branch into ~/.local/bin.
 #
 # Private repo (after `gh auth login`):
 #   curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
-#     https://raw.githubusercontent.com/kartikvarma/context-engine/dev/install.sh | bash
+#     https://raw.githubusercontent.com/kartikvarma/phonon/dev/install.sh | bash
 #
 # Public repo:
-#   curl -fsSL https://raw.githubusercontent.com/kartikvarma/context-engine/dev/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/kartikvarma/phonon/dev/install.sh | bash
 #
-# BINDIR overrides the destination. CONTEXT_ENGINE_REF overrides the git branch.
-# CONTEXT_ENGINE_TAGS=notreesitter skips the C compiler and the grammar download.
-# CONTEXT_ENGINE_AGENT=skill|mcp|both|skip chooses how agents connect.
+# BINDIR overrides the destination. PHONON_REF overrides the git branch.
+# PHONON_TAGS=notreesitter skips the C compiler and the grammar download.
+# PHONON_AGENT=skill|mcp|both|skip chooses how agents connect.
 #   skill (recommended) is the default when a terminal is available.
-# CONTEXT_ENGINE_HOSTS=claude,codex,pi,opencode,grok,copilot limits which agents.
-# CONTEXT_ENGINE_ROOT is the worktree registered for MCP. Default is the current directory.
+# PHONON_HOSTS=claude,codex,pi,opencode,grok,copilot limits which agents.
+# PHONON_ROOT is the worktree registered for MCP. Default is the current directory.
 set -eu
 
-repo="kartikvarma/context-engine"
-ref="${CONTEXT_ENGINE_REF:-dev}"
+repo="kartikvarma/phonon"
+ref="${PHONON_REF:-dev}"
 bindir="${BINDIR:-${HOME}/.local/bin}"
 url="https://github.com/${repo}.git"
 
@@ -39,7 +39,7 @@ if [ "${major:-0}" -lt 1 ] || { [ "$major" -eq 1 ] && [ "${minor:-0}" -lt 26 ]; 
 	die "Go 1.26 or newer is required (found ${goversion:-none})"
 fi
 
-tags="${CONTEXT_ENGINE_TAGS:-}"
+tags="${PHONON_TAGS:-}"
 if [ -z "$tags" ]; then
 	if command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; then
 		export CGO_ENABLED=1
@@ -59,17 +59,17 @@ src=$(mktemp -d)
 trap 'rm -rf "$src"' EXIT
 
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-	gh repo clone "$repo" "$src/context-engine" -- --depth 1 --branch "$ref"
+	gh repo clone "$repo" "$src/phonon" -- --depth 1 --branch "$ref"
 else
-	git clone --depth 1 --branch "$ref" "$url" "$src/context-engine"
+	git clone --depth 1 --branch "$ref" "$url" "$src/phonon"
 fi
 
 mkdir -p "$bindir"
-dest="${bindir}/ace"
+dest="${bindir}/phonon"
 if [ -n "$tags" ]; then
-	(cd "$src/context-engine" && go build -tags "$tags" -o "$dest" ./cmd/context-engine)
+	(cd "$src/phonon" && go build -tags "$tags" -o "$dest" ./cmd/phonon)
 else
-	(cd "$src/context-engine" && go build -o "$dest" ./cmd/context-engine)
+	(cd "$src/phonon" && go build -o "$dest" ./cmd/phonon)
 fi
 chmod 755 "$dest"
 
@@ -79,4 +79,4 @@ case ":${PATH}:" in
 *) printf 'install.sh: add %s to PATH\n' "$bindir" >&2 ;;
 esac
 
-CONTEXT_ENGINE_BIN="$dest" bash "$src/context-engine/install-agents.sh" "$src/context-engine/skills/context-engine"
+PHONON_BIN="$dest" bash "$src/phonon/install-agents.sh" "$src/phonon/skills/phonon"

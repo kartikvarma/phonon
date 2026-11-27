@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"context-engine/internal/store"
+	"phonon/internal/store"
 )
 
 func TestDeclLineIsTheDeclarationOnly(t *testing.T) {

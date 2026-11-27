@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"context-engine/internal/query"
+	"phonon/internal/query"
 )
 
 const instructions = "When message is not `Index ready.`, tell the user that sentence before using the hits."
@@ -150,7 +150,7 @@ func initResult(params json.RawMessage) map[string]any {
 	return map[string]any{
 		"protocolVersion": ver,
 		"capabilities":    map[string]any{"logging": map[string]any{}},
-		"serverInfo":      map[string]any{"name": "context-engine", "version": "1"},
+		"serverInfo":      map[string]any{"name": "phonon", "version": "1"},
 		"instructions":    instructions,
 	}
 }
