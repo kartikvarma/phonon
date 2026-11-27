@@ -25,6 +25,7 @@ import (
 	"phonon/internal/search"
 	"phonon/internal/store"
 	"phonon/internal/symbols"
+	"phonon/internal/tokens"
 )
 
 const defaultWait = 30 * time.Second
@@ -1067,13 +1068,17 @@ func (d *Daemon) symbolMap(ctx context.Context, req query.Request) query.Respons
 	if req.Budget < 0 {
 		return d.fail("invalid_query", "limit must be at least 1")
 	}
+	tok, err := tokens.Open(req.Tokenizer)
+	if err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
 	if err := d.waitSymbols(ctx); err != nil {
 		return d.waitErr(err, "symbol index is not ready")
 	}
 	resp := d.statusResponse(true)
 	resp.OK = true
 	view := d.store.View()
-	lines, syms := symbols.MapSymbols(view, req.Query, req.Budget)
+	lines, syms := symbols.MapSymbolsWith(view, req.Query, req.Budget, tok.Count)
 	resp.Lines = lines
 	resp.Symbols = refs(view, syms, 0)
 	return resp

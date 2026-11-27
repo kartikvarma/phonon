@@ -9,4 +9,8 @@ require (
 	golang.org/x/sys v0.13.0
 )
 
-require github.com/mattn/go-pointer v0.0.1 // indirect
+require (
+	github.com/dlclark/regexp2/v2 v2.5.1 // indirect
+	github.com/mattn/go-pointer v0.0.1 // indirect
+	github.com/tiktoken-go/tokenizer v0.10.0 // indirect
+)

@@ -36,6 +36,7 @@ type Request struct {
 	Depth     int    `json:"depth,omitempty"`
 	Budget    int    `json:"budget,omitempty"`
 	Direction string `json:"direction,omitempty"`
+	Tokenizer string `json:"tokenizer,omitempty"`
 }
 
 // Ref is one symbol row for define, callers, or an ambiguous list.

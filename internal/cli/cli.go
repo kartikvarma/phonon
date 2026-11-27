@@ -317,14 +317,15 @@ func runCallers(args []string, stdout io.Writer) int {
 }
 
 func runMap(args []string, stdout io.Writer) int {
-	args = reorderFlags(args, "root", "tokens", "fields")
-	if code := rejectUnknown(args, stdout, "root", "tokens", "fields", "json", "help", "h"); code != 0 {
+	args = reorderFlags(args, "root", "tokens", "tokenizer", "fields")
+	if code := rejectUnknown(args, stdout, "root", "tokens", "tokenizer", "fields", "json", "help", "h"); code != 0 {
 		return code
 	}
 	fs := flag.NewFlagSet("map", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	rootFlag := fs.String("root", "", "worktree root")
 	tokens := fs.Int("tokens", 0, "token budget")
+	tokenizer := fs.String("tokenizer", "", "tokenizer name or path")
 	fields := fs.String("fields", "", "extra columns")
 	asJSON := fs.Bool("json", false, "print the socket object")
 	help := fs.Bool("help", false, "show flags")
@@ -344,7 +345,7 @@ func runMap(args []string, stdout io.Writer) int {
 	if err != nil {
 		return rootMissing(stdout)
 	}
-	resp, err := query.Call(root, query.Request{Op: "map", Query: strings.Join(fs.Args(), " "), Budget: *tokens})
+	resp, err := query.Call(root, query.Request{Op: "map", Query: strings.Join(fs.Args(), " "), Budget: *tokens, Tokenizer: *tokenizer})
 	if err != nil {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
 		return 1
@@ -487,7 +488,7 @@ phonon find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields
 phonon search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
 phonon define NAME [--root PATH] [--fields LIST] [--json]
 phonon callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
-phonon map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
+phonon map [QUERY] [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--fields LIST] [--json]
 phonon status [--root PATH] [--json]
 phonon mcp --root PATH
 phonon daemon --root PATH
@@ -499,7 +500,7 @@ const defineHelp = `phonon define NAME [--root PATH] [--partial] [--fields LIST]
 const callersHelp = `phonon callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
 `
 
-const mapHelp = `phonon map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
+const mapHelp = `phonon map [QUERY] [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--fields LIST] [--json]
 `
 
 const findHelp = `phonon find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]

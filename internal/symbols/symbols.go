@@ -789,27 +789,22 @@ func Map(view *store.Snapshot, query string, budget int) []string {
 
 // MapSymbols behaves like Map and also returns the corresponding symbol records.
 func MapSymbols(view *store.Snapshot, query string, budget int) ([]string, []store.Symbol) {
-	if view == nil || strings.TrimSpace(query) == "" {
-		return nil, nil
+	return MapSymbolsWith(view, query, budget, nil)
+}
+
+// RankFiles computes Personalized PageRank over resolved calls and imports edges
+// using the supplied per-file seed weights (defaulting unlisted files to 1).
+func RankFiles(view *store.Snapshot, seeds map[uint32]float64) map[uint32]float64 {
+	if view == nil {
+		return map[uint32]float64{}
 	}
-	if budget <= 0 {
-		budget = 1024
-	}
-	if budget > 8192 {
-		budget = 8192
-	}
-	terms := map[string]bool{}
-	for _, term := range strings.Fields(query) {
-		terms[term] = true
-	}
-	personal := map[uint32]float64{}
+	personal := make(map[uint32]float64, len(view.Files))
 	for _, file := range view.Files {
-		personal[file.ID] = 1
-	}
-	for _, sym := range view.Symbols {
-		if sym.Kind != "file" && terms[sym.Name] {
-			personal[sym.FileID] = 10
+		w := 1.0
+		if sw, ok := seeds[file.ID]; ok {
+			w = sw
 		}
+		personal[file.ID] = w
 	}
 	weight := map[[2]uint32]float64{}
 	for _, edge := range view.Edges {
@@ -826,7 +821,32 @@ func MapSymbols(view *store.Snapshot, query string, budget int) ([]string, []sto
 	for key, n := range weight {
 		weight[key] = math.Sqrt(n)
 	}
-	rank := pageRank(personal, weight)
+	return pageRank(personal, weight)
+}
+
+// MapSymbolsWith behaves like MapSymbols but measures each signature's token
+// cost using count when non-nil (falling back to 4 bytes/token when nil).
+func MapSymbolsWith(view *store.Snapshot, query string, budget int, count func(string) int) ([]string, []store.Symbol) {
+	if view == nil || strings.TrimSpace(query) == "" {
+		return nil, nil
+	}
+	if budget <= 0 {
+		budget = 1024
+	}
+	if budget > 8192 {
+		budget = 8192
+	}
+	terms := map[string]bool{}
+	for _, term := range strings.Fields(query) {
+		terms[term] = true
+	}
+	seeds := map[uint32]float64{}
+	for _, sym := range view.Symbols {
+		if sym.Kind != "file" && terms[sym.Name] {
+			seeds[sym.FileID] = 10
+		}
+	}
+	rank := RankFiles(view, seeds)
 	pathOf := filePaths(view)
 	ids := make([]uint32, 0, len(view.Files))
 	for _, file := range view.Files {
@@ -858,7 +878,12 @@ func MapSymbols(view *store.Snapshot, query string, budget int) ([]string, []sto
 			return sigs[i].StartLine < sigs[j].StartLine
 		})
 		for _, sym := range sigs {
-			cost := (len(sym.Sig) + 3) / 4
+			var cost int
+			if count != nil {
+				cost = count(sym.Sig)
+			} else {
+				cost = (len(sym.Sig) + 3) / 4
+			}
 			if cost < 1 {
 				cost = 1
 			}

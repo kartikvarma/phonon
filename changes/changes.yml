@@ -105,9 +105,21 @@ slices:
     status: done
     interfaces: [CLI, Daemon, Store, GrammarCache, MCPServer, AgentSkill, AgentMCP]
   - id: tokens-bpe
-    status: pending
+    status: in_progress
     interfaces: [Tokenizer, Packer, TokenExporter, QueryPack, QueryTokens]
-    tasks: []
+    tasks:
+      - id: t18
+        title: Native BPE tokenizer and exact map budgets
+        status: done
+        path: changes/phonon/t18-bpe-tokenizer-and-map.md
+      - id: t19
+        title: 3-tier AST-pruned Packer and phonon pack CLI
+        status: pending
+        path: changes/phonon/t19-packer-and-pack-cli.md
+      - id: t20
+        title: Deterministic TokenExporter and phonon tokens --format ids
+        status: pending
+        path: changes/phonon/t20-tokens-export-ids.md
   - id: embed-runtime
     status: pending
     interfaces: [ModelSpec, Backend, DeviceInfo, Setup, Prefetch]

@@ -99,6 +99,12 @@ Replace gob payload serialization with a flat binary v2 arena mapped with `unix.
 
 Implement `internal/tokens` with native BPE tokenization (`o200k_base`, `cl100k_base`, `tokenizer.json`), replace the 4-byte estimate in `map`, add 3-tier AST-pruned `phonon pack` TOON output, and add `phonon tokens --format ids` with KV-cache-stable deterministic ordering.
 
+| Task | Owns | File |
+|---|---|---|
+| t18 | `Tokenizer`, `o200k_base`/`cl100k_base`/`tokenizer.json`, exact `map` budgets | [t18-bpe-tokenizer-and-map.md](t18-bpe-tokenizer-and-map.md) |
+| t19 | `Packer`, 3-tier AST-pruned `phonon pack` TOON and `--json` | [t19-packer-and-pack-cli.md](t19-packer-and-pack-cli.md) |
+| t20 | `TokenExporter`, deterministic `phonon tokens --format ids` | [t20-tokens-export-ids.md](t20-tokens-export-ids.md) |
+
 ## embed-runtime
 
 Implement `internal/embed` with `purego` dynamic ONNX Runtime loading across CPU/GPU/NPU (CoreML, CUDA, ROCm, OpenVINO, CPU), `ModelSpec` registry (`gemma2` default, hardware-gated `qwen3`, `none`), `phonon setup` hardware probe + config persistence, detached post-install `phonon prefetch` with SHA-256 verification, and `-tags noembed`.
