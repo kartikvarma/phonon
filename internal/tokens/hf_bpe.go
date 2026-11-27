@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/dlclark/regexp2/v2"
+	"golang.org/x/text/unicode/norm"
 )
 
 const gpt2SplitPattern = `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
@@ -285,8 +286,16 @@ func buildNormalizer(raw json.RawMessage) (func(string) string, error) {
 
 func compileNormalizer(cfg hfNormalizerJSON) (func(string) string, error) {
 	switch cfg.Type {
-	case "", "NFC", "NFKC", "NFD", "NFKD", "ByteLevel":
+	case "":
 		return nil, nil
+	case "NFC":
+		return norm.NFC.String, nil
+	case "NFKC":
+		return norm.NFKC.String, nil
+	case "NFD":
+		return norm.NFD.String, nil
+	case "NFKD":
+		return norm.NFKD.String, nil
 	case "Lowercase":
 		return strings.ToLower, nil
 	case "Prepend":
@@ -354,7 +363,7 @@ func compileNormalizer(cfg hfNormalizerJSON) (func(string) string, error) {
 			return s
 		}, nil
 	default:
-		return nil, nil
+		return nil, fmt.Errorf("unsupported normalizer type %q", cfg.Type)
 	}
 }
 
@@ -489,7 +498,7 @@ func compilePreTokenizer(cfg hfPreTokenizerJSON) (preStep, bool, string, string,
 			return out
 		}, false, "", "", nil
 	default:
-		return nil, false, "", "", nil
+		return nil, false, "", "", fmt.Errorf("unsupported pre_tokenizer type %q", cfg.Type)
 	}
 }
 

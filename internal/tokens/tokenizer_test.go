@@ -278,7 +278,31 @@ func TestHFTokenizerJSON(t *testing.T) {
 		t.Fatalf("Metaspace Decode = %q, want %q", got, "hi go")
 	}
 
-	// 5) Error cases: missing file and unsupported model type.
+	// 5) NFC normalizer: composed "caf\u00e9" and decomposed "cafe\u0301" produce identical IDs.
+	nfcPath := filepath.Join(dir, "nfc.json")
+	nfcJSON := `{
+  "normalizer": {"type": "NFC"},
+  "pre_tokenizer": {"type": "WhitespaceSplit"},
+  "model": {
+    "type": "BPE",
+    "vocab": {"c": 0, "a": 1, "f": 2, "é": 3, "ca": 4, "caf": 5, "café": 6},
+    "merges": ["c a", "ca f", "caf é"]
+  }
+}`
+	if err := os.WriteFile(nfcPath, []byte(nfcJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nfcTok, err := Open(nfcPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", nfcPath, err)
+	}
+	composed := nfcTok.Encode("caf\u00e9")
+	decomposed := nfcTok.Encode("cafe\u0301")
+	if !reflect.DeepEqual(composed, []uint32{6}) || !reflect.DeepEqual(composed, decomposed) {
+		t.Fatalf("NFC Encode composed=%v decomposed=%v, want [6]", composed, decomposed)
+	}
+
+	// 6) Error cases: missing file, unsupported model type, unknown normalizer, unknown pre_tokenizer.
 	if _, err := Open(filepath.Join(dir, "missing.json")); err == nil {
 		t.Fatal("expected error for missing tokenizer file")
 	}
@@ -288,5 +312,19 @@ func TestHFTokenizerJSON(t *testing.T) {
 	}
 	if _, err := Open(badPath); err == nil {
 		t.Fatal("expected error for unsupported model type")
+	}
+	badNormPath := filepath.Join(dir, "bad_norm.json")
+	if err := os.WriteFile(badNormPath, []byte(`{"normalizer":{"type":"BertNormalizer"},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(badNormPath); err == nil {
+		t.Fatal("expected error for unsupported normalizer type")
+	}
+	badPrePath := filepath.Join(dir, "bad_pre.json")
+	if err := os.WriteFile(badPrePath, []byte(`{"pre_tokenizer":{"type":"Punctuation"},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(badPrePath); err == nil {
+		t.Fatal("expected error for unsupported pre_tokenizer type")
 	}
 }
