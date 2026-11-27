@@ -2,15 +2,15 @@
 
 - **id:** t22
 - **slice:** embed-runtime
-- **status:** pending
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] `Backend` loads ONNX Runtime with `purego` from `os.UserCacheDir()/phonon/runtime/<ort-version>/` and does not link a static `.a` or require cgo.
-- [ ] Session creation tries providers in the design order and falls back to CPU. One failure line is written to the caller-supplied log, not a second process.
-- [ ] `Embed` runs the active `ModelSpec`: query prefix or document text, pool, truncate to `DefaultDims`, L2-normalize. `gemma2` still rejects `fp16` weights before a session is created.
-- [ ] `FakeBackend` returns deterministic unit vectors from the input text and does not open a library or the network.
-- [ ] `go test -tags noembed ./internal/embed` builds. `OpenBackend` returns an error. `FakeBackend` still works.
+- [x] `Backend` loads ONNX Runtime with `purego` from `os.UserCacheDir()/phonon/runtime/<ort-version>/` and does not link a static `.a` or require cgo.
+- [x] Session creation tries providers in the design order and falls back to CPU. One failure line is written to the caller-supplied log, not a second process.
+- [x] `Embed` runs the active `ModelSpec`: query prefix or document text, pool, truncate to `DefaultDims`, L2-normalize. `gemma2` still rejects `fp16` weights before a session is created.
+- [x] `FakeBackend` returns deterministic unit vectors from the input text and does not open a library or the network.
+- [x] `go test -tags noembed ./internal/embed` builds. `OpenBackend` returns an error. `FakeBackend` still works.
 
 ## Interfaces this task owns
 
@@ -41,7 +41,7 @@ type Backend interface {
 }
 
 func OpenBackend(spec ModelSpec, cacheDir string, log func(string)) (Backend, error)
-func NewFakeBackend(spec ModelSpec) Backend
+func NewFakeBackend(spec ModelSpec) (Backend, error)
 ```
 
 Provider order, first session that loads wins:
@@ -73,3 +73,5 @@ Tests use `NewFakeBackend` and a stub library path. They do not download ONNX Ru
 ## Notes
 
 Windows providers stay out of this slice. The embedding indexer phase stays in `vector-store`.
+
+Implemented on `embed-runtime`. `OpenBackend` dlopens `runtime/1.27.0/libonnxruntime.{dylib,so}` with `purego` and does not run a graph. A missing library or `none` fails before `Dlopen`. `gemma2` `fp16` fails in `CheckQuantization` before the library is opened. Provider fallback is `selectProvider`. `NewFakeBackend` returns `(Backend, error)` so `none` can fail. `go test -tags notreesitter ./internal/embed` and `go test -tags noembed ./internal/embed` pass. Setup and prefetch stay in t23.

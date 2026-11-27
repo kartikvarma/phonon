@@ -130,7 +130,7 @@ slices:
         path: changes/phonon/t21-model-spec.md
       - id: t22
         title: ONNX Runtime backend
-        status: pending
+        status: done
         path: changes/phonon/t22-onnx-backend.md
       - id: t23
         title: setup and prefetch
