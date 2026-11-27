@@ -62,7 +62,7 @@ slices:
         status: done
         path: changes/phonon/t10-mcp.md
   - id: agent-install
-    status: review
+    status: done
     interfaces: [AgentSkill, AgentMCP]
     tasks:
       - id: t11
@@ -104,3 +104,23 @@ slices:
   - id: rebrand
     status: done
     interfaces: [CLI, Daemon, Store, GrammarCache, MCPServer, AgentSkill, AgentMCP]
+  - id: tokens-bpe
+    status: pending
+    interfaces: [Tokenizer, Packer, TokenExporter, QueryPack, QueryTokens]
+    tasks: []
+  - id: embed-runtime
+    status: pending
+    interfaces: [ModelSpec, Backend, DeviceInfo, Setup, Prefetch]
+    tasks: []
+  - id: vector-store
+    status: pending
+    interfaces: [Chunker, VectorStore]
+    tasks: []
+  - id: hybrid-pack
+    status: pending
+    interfaces: [HybridRanker, QueryPack, QuerySearch, MCPServer]
+    tasks: []
+  - id: latent-export
+    status: pending
+    interfaces: [TokenExporter, QueryTokens]
+    tasks: []

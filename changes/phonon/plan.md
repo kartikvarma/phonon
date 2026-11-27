@@ -5,7 +5,7 @@
 - **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`.
 - **design:** [docs/design.md](../../docs/design.md)
 
-The find, search, symbols, and mcp slices are merged into `dev`.
+The find, search, symbols, mcp, agent-install, fast-index, mmap-store, and rebrand slices are merged into `dev`.
 
 A slice is demonstrable from the CLI before the next slice exists. Commits inside a slice stay around five or six files. Tests are `go test ./...`. Tree-sitter tests that would download a grammar must use a fake downloader. `go test -tags notreesitter ./...` stays on the regex outline and does not open the network.
 
@@ -21,6 +21,11 @@ A slice is demonstrable from the CLI before the next slice exists. Commits insid
 | 6 | fast-index | into `dev` | fast cold indexing, zero-alloc search fast-reject, `map --fields` | symbols |
 | 7 | mmap-store | into `dev` | binary v2 snapshot, `unix.Mmap` postings, LSM dirty overlay | fast-index |
 | 8 | rebrand | into `dev` | unified `phonon` binary, module, `.phonon/`, `PHONON_*` env vars | mmap-store |
+| 9 | tokens-bpe | into `dev` | native BPE tokenizer, exact `map` budgets, `phonon pack` (3-tier TOON), `phonon tokens --format ids` | rebrand |
+| 10 | embed-runtime | into `dev` | `purego` ONNX Runtime loader (CPU/GPU/NPU), `ModelSpec` (`gemma2` default + `qwen3`), `phonon setup`, detached `phonon prefetch` | rebrand |
+| 11 | vector-store | into `dev` | AST chunker, `vectors.bin` mmap arena, non-blocking `embedding` phase, incremental chunk hashing | embed-runtime |
+| 12 | hybrid-pack | into `dev` | RRF vector + trigram + PageRank fusion in `phonon pack`, `search --semantic`, MCP `pack_context` | tokens-bpe, vector-store |
+| 13 | latent-export | into `dev` | `phonon tokens --format vec` FP16/INT8 soft-token tensor export (inline or shared mmap) | vector-store |
 
 Search does not wait on symbols. The `def` column in search results becomes meaningful in the symbols slice. The on-disk snapshot grows with each slice: file records, then trigram postings, then symbols and edges.
 
@@ -89,3 +94,23 @@ Replace gob payload serialization with a flat binary v2 arena mapped with `unix.
 |---|---|---|
 | t16 | Binary v2 codec (`PHONON\x00\x02`), `unix.Mmap` reader, delta-varint postings | [t16-binary-snapshot-mmap.md](t16-binary-snapshot-mmap.md) |
 | t17 | `Bitset` + `delta` overlay, fast small-update `Store.Swap`, `Save` compaction | [t17-lsm-dirty-overlay.md](t17-lsm-dirty-overlay.md) |
+
+## tokens-bpe
+
+Implement `internal/tokens` with native BPE tokenization (`o200k_base`, `cl100k_base`, `tokenizer.json`), replace the 4-byte estimate in `map`, add 3-tier AST-pruned `phonon pack` TOON output, and add `phonon tokens --format ids` with KV-cache-stable deterministic ordering.
+
+## embed-runtime
+
+Implement `internal/embed` with `purego` dynamic ONNX Runtime loading across CPU/GPU/NPU (CoreML, CUDA, ROCm, OpenVINO, CPU), `ModelSpec` registry (`gemma2` default, hardware-gated `qwen3`, `none`), `phonon setup` hardware probe + config persistence, detached post-install `phonon prefetch` with SHA-256 verification, and `-tags noembed`.
+
+## vector-store
+
+Add AST symbol chunking, content-addressed `vectors.bin` (`PHNVEC\x00\x01`) mmap store with binary/int8/fp16 payloads, model-switch invalidation, and the non-blocking `embedding` indexer phase.
+
+## hybrid-pack
+
+Fuse `vectors.bin` similarity, trigram/fuzzy hits, and Personalized PageRank over `calls`/`imports` edges in `phonon pack`, `phonon search --semantic`, and MCP `pack_context`.
+
+## latent-export
+
+Add `phonon tokens --format vec` to serve `[N, D]` FP16/INT8 soft-token embedding tensors over the socket or read-only shared `mmap` under `<root>/.phonon/tmp/`.
