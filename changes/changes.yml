@@ -114,11 +114,11 @@ slices:
         path: changes/phonon/t18-bpe-tokenizer-and-map.md
       - id: t19
         title: 3-tier AST-pruned Packer and phonon pack CLI
-        status: pending
+        status: done
         path: changes/phonon/t19-packer-and-pack-cli.md
       - id: t20
         title: Deterministic TokenExporter and phonon tokens --format ids
-        status: pending
+        status: in_progress
         path: changes/phonon/t20-tokens-export-ids.md
   - id: embed-runtime
     status: pending

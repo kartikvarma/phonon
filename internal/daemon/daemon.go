@@ -177,6 +177,8 @@ func (d *Daemon) Handle(ctx context.Context, req query.Request) query.Response {
 		return d.callers(ctx, req)
 	case "map":
 		return d.symbolMap(ctx, req)
+	case "pack":
+		return d.pack(ctx, req)
 	default:
 		return d.fail("invalid_query", "unknown operation")
 	}
@@ -1082,6 +1084,85 @@ func (d *Daemon) symbolMap(ctx context.Context, req query.Request) query.Respons
 	resp.Lines = lines
 	resp.Symbols = refs(view, syms, 0)
 	return resp
+}
+
+func (d *Daemon) pack(ctx context.Context, req query.Request) query.Response {
+	if req.Budget < 0 {
+		return d.fail("invalid_query", "tokens must be at least 1")
+	}
+	if req.Focal < 0 || req.Focal > 100 {
+		return d.fail("invalid_query", "focal must be between 0 and 100")
+	}
+	tok, err := tokens.Open(req.Tokenizer)
+	if err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
+	if !req.Partial {
+		if err := d.waitSymbols(ctx); err != nil {
+			return d.waitErr(err, "symbol index is not ready")
+		}
+	} else {
+		if err := d.waitReady(ctx); err != nil {
+			return d.waitErr(err, "file list is not published")
+		}
+	}
+	resp := d.statusResponse(true)
+	resp.OK = true
+	view := d.store.View()
+	packer := &tokens.Packer{Tokenizer: tok}
+	res := packer.Pack(ctx, view, nil, req.Query, tokens.PackOpts{
+		Root:      d.root,
+		Budget:    req.Budget,
+		FocalPct:  req.Focal,
+		Prune:     req.Prune,
+		Tokenizer: tok,
+	})
+	resp.Partial = resp.Partial || res.Partial
+	resp.Pack = packToWire(res)
+	return resp
+}
+
+func packToWire(res tokens.PackResult) *query.PackResult {
+	focal := make([]query.PackFocal, len(res.Focal))
+	for i, item := range res.Focal {
+		focal[i] = query.PackFocal{
+			Path:      item.Path,
+			Line:      item.StartLine,
+			EndLine:   item.EndLine,
+			Kind:      item.Kind,
+			Name:      item.Name,
+			Tokens:    item.Tokens,
+			ChunkHash: item.ChunkHash,
+			Code:      item.Code,
+		}
+	}
+	neighbors := make([]query.PackNeighbor, len(res.Neighbors))
+	for i, item := range res.Neighbors {
+		neighbors[i] = query.PackNeighbor{
+			Path: item.Path,
+			Line: item.StartLine,
+			Kind: item.Kind,
+			Sig:  item.Sig,
+		}
+	}
+	peripheral := make([]query.PackPeripheral, len(res.Peripheral))
+	for i, item := range res.Peripheral {
+		peripheral[i] = query.PackPeripheral{
+			Path:    item.Path,
+			Symbols: strings.Join(item.Symbols, ";"),
+		}
+	}
+	return &query.PackResult{
+		TokensUsed: res.TokensUsed,
+		Budget:     res.Budget,
+		Tokenizer:  res.Tokenizer,
+		Tier1:      res.Tier1,
+		Tier2:      res.Tier2,
+		Tier3:      res.Tier3,
+		Focal:      focal,
+		Neighbors:  neighbors,
+		Peripheral: peripheral,
+	}
 }
 
 func (d *Daemon) waitSymbols(ctx context.Context) error {
