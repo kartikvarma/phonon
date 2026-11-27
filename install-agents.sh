@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Point installed agents at context-engine.
+# Point installed agents at phonon.
 #
 # Usage: install-agents.sh SKILL_DIR
 #        install-agents.sh --test
 #
-# CONTEXT_ENGINE_AGENT=skill|mcp|both|skip
+# PHONON_AGENT=skill|mcp|both|skip
 #   skill (recommended) copies the skill. mcp writes a per-worktree server.
-# CONTEXT_ENGINE_HOSTS=claude,codex,pi,opencode,grok,copilot
-# CONTEXT_ENGINE_BIN   binary name or path in MCP entries (default: ace)
-# CONTEXT_ENGINE_ROOT is the worktree for MCP. Default is the current directory.
-# With no terminal and no CONTEXT_ENGINE_AGENT, this exits 0 and changes nothing.
+# PHONON_HOSTS=claude,codex,pi,opencode,grok,copilot
+# PHONON_BIN   binary name or path in MCP entries (default: phonon)
+# PHONON_ROOT is the worktree for MCP. Default is the current directory.
+# With no terminal and no PHONON_AGENT, this exits 0 and changes nothing.
 set -eu
 
 die() {
@@ -50,7 +50,7 @@ if mode in ("mcp", "opencode"):
             data["mcpServers"] = servers
         if not isinstance(servers, dict):
             raise SystemExit("mcpServers is not an object")
-        servers["context-engine"] = {
+        servers["phonon"] = {
             "type": "stdio",
             "command": command,
             "args": args,
@@ -62,14 +62,14 @@ if mode in ("mcp", "opencode"):
             data["mcp"] = mcp
         if not isinstance(mcp, dict):
             raise SystemExit("mcp is not an object")
-        mcp["context-engine"] = {
+        mcp["phonon"] = {
             "type": "local",
             "command": [command] + args,
             "enabled": True,
         }
     save(path, json.dumps(data, indent=2) + "\n")
 else:
-    header = "[mcp_servers.context-engine]"
+    header = "[mcp_servers.phonon]"
     body = "command = %s\nargs = %s\n" % (json.dumps(command), json.dumps(args))
     if mode == "grok":
         body += "enabled = true\n"
@@ -149,25 +149,25 @@ link_skill() {
 
 install_skill() {
 	[ -f "$skill_dir/SKILL.md" ] || die "missing $skill_dir/SKILL.md"
-	canonical="${HOME}/.agents/skills/context-engine"
+	canonical="${HOME}/.agents/skills/phonon"
 	mkdir -p "$canonical"
 	cp "$skill_dir/SKILL.md" "$canonical/SKILL.md"
 	printf 'skill %s\n' "$canonical"
 	if want claude; then
-		link_skill "${HOME}/.claude/skills/context-engine"
+		link_skill "${HOME}/.claude/skills/phonon"
 	fi
 	if want codex; then
-		link_skill "${HOME}/.codex/skills/context-engine"
+		link_skill "${HOME}/.codex/skills/phonon"
 	fi
 	if want pi; then
-		link_skill "${HOME}/.pi/agent/skills/context-engine"
+		link_skill "${HOME}/.pi/agent/skills/phonon"
 	fi
 }
 
 install_mcp() {
 	command -v python3 >/dev/null 2>&1 || die "python3 is required to write MCP config"
-	bin=${CONTEXT_ENGINE_BIN:-ace}
-	root=${CONTEXT_ENGINE_ROOT:-$PWD}
+	bin=${PHONON_BIN:-phonon}
+	root=${PHONON_ROOT:-$PWD}
 	root=$(cd "$root" && pwd -P) || die "root is not a directory"
 	if [ "$root" = / ]; then
 		die "refusing MCP config in /"
@@ -200,12 +200,12 @@ install_mcp() {
 
 run() {
 	skill_dir=${1:?usage: install-agents.sh SKILL_DIR}
-	if [ -z "${CONTEXT_ENGINE_AGENT:-}" ]; then
+	if [ -z "${PHONON_AGENT:-}" ]; then
 		if [ ! -r /dev/tty ]; then
-			printf 'install-agents: no terminal; skipped. Set CONTEXT_ENGINE_AGENT=skill to install the skill.\n' >&2
+			printf 'install-agents: no terminal; skipped. Set PHONON_AGENT=skill to install the skill.\n' >&2
 			exit 0
 		fi
-		printf 'How should agents use context-engine?\n  1) skill (recommended)\n  2) mcp\n  3) both\n  4) skip\nChoice [1]: ' >/dev/tty
+		printf 'How should agents use phonon?\n  1) skill (recommended)\n  2) mcp\n  3) both\n  4) skip\nChoice [1]: ' >/dev/tty
 		IFS= read -r choice </dev/tty || choice=
 		case ${choice:-1} in
 		1 | skill) agent=skill ;;
@@ -215,19 +215,19 @@ run() {
 		*) die "unknown choice: $choice" ;;
 		esac
 	else
-		agent=$CONTEXT_ENGINE_AGENT
+		agent=$PHONON_AGENT
 	fi
 	case $agent in
 	skill | mcp | both | skip) ;;
-	*) die "unknown CONTEXT_ENGINE_AGENT: $agent" ;;
+	*) die "unknown PHONON_AGENT: $agent" ;;
 	esac
 	if [ "$agent" = skip ]; then
 		exit 0
 	fi
 
 	detected=$(detect_hosts)
-	if [ -n "${CONTEXT_ENGINE_HOSTS+x}" ]; then
-		hosts=$CONTEXT_ENGINE_HOSTS
+	if [ -n "${PHONON_HOSTS+x}" ]; then
+		hosts=$PHONON_HOSTS
 	elif [ -r /dev/tty ]; then
 		printf 'Agents found: %s\nWhich agents? [all]: ' "${detected:-none}" >/dev/tty
 		IFS= read -r hosts </dev/tty || hosts=
@@ -256,23 +256,23 @@ self_test() {
 	bash -n "$here/install-agents.sh"
 	tmp=$(mktemp -d)
 	trap 'rm -rf "$tmp"' EXIT
-	skill="$here/skills/context-engine"
+	skill="$here/skills/phonon"
 
-	HOME="$tmp/home" CONTEXT_ENGINE_AGENT=skill CONTEXT_ENGINE_HOSTS=claude,codex,pi \
+	HOME="$tmp/home" PHONON_AGENT=skill PHONON_HOSTS=claude,codex,pi \
 		bash "$here/install-agents.sh" "$skill" >/dev/null
-	test -f "$tmp/home/.agents/skills/context-engine/SKILL.md"
-	grep -q 'name: context-engine' "$tmp/home/.agents/skills/context-engine/SKILL.md"
-	test "$(readlink "$tmp/home/.claude/skills/context-engine")" = "$tmp/home/.agents/skills/context-engine"
-	test "$(readlink "$tmp/home/.codex/skills/context-engine")" = "$tmp/home/.agents/skills/context-engine"
-	test "$(readlink "$tmp/home/.pi/agent/skills/context-engine")" = "$tmp/home/.agents/skills/context-engine"
-	test ! -e "$tmp/home/.config/opencode/skills/context-engine"
+	test -f "$tmp/home/.agents/skills/phonon/SKILL.md"
+	grep -q 'name: phonon' "$tmp/home/.agents/skills/phonon/SKILL.md"
+	test "$(readlink "$tmp/home/.claude/skills/phonon")" = "$tmp/home/.agents/skills/phonon"
+	test "$(readlink "$tmp/home/.codex/skills/phonon")" = "$tmp/home/.agents/skills/phonon"
+	test "$(readlink "$tmp/home/.pi/agent/skills/phonon")" = "$tmp/home/.agents/skills/phonon"
+	test ! -e "$tmp/home/.config/opencode/skills/phonon"
 
-	mkdir -p "$tmp/home2/.claude/skills/context-engine"
-	echo keep >"$tmp/home2/.claude/skills/context-engine/SKILL.md"
-	HOME="$tmp/home2" CONTEXT_ENGINE_AGENT=skill CONTEXT_ENGINE_HOSTS=claude \
+	mkdir -p "$tmp/home2/.claude/skills/phonon"
+	echo keep >"$tmp/home2/.claude/skills/phonon/SKILL.md"
+	HOME="$tmp/home2" PHONON_AGENT=skill PHONON_HOSTS=claude \
 		bash "$here/install-agents.sh" "$skill" >/dev/null
-	grep -q keep "$tmp/home2/.claude/skills/context-engine/SKILL.md"
-	test -f "$tmp/home2/.agents/skills/context-engine/SKILL.md"
+	grep -q keep "$tmp/home2/.claude/skills/phonon/SKILL.md"
+	test -f "$tmp/home2/.agents/skills/phonon/SKILL.md"
 
 	proj="$tmp/proj"
 	mkdir -p "$proj/.codex"
@@ -280,69 +280,69 @@ self_test() {
 	printf 'model = "x"\n' >"$proj/.codex/config.toml"
 	printf '{"mcp":{"other":{"type":"local","command":["true"],"enabled":true}}}\n' >"$proj/opencode.json"
 	printf '{"mcpServers":{"other":{"command":"true"}}}\n' >"$proj/.mcp.json"
-	HOME="$tmp/home3" CONTEXT_ENGINE_AGENT=both CONTEXT_ENGINE_HOSTS=claude,codex,pi,opencode,grok,copilot \
-		CONTEXT_ENGINE_ROOT="$proj" bash "$here/install-agents.sh" "$skill" >/dev/null
-	HOME="$tmp/home3" CONTEXT_ENGINE_AGENT=mcp CONTEXT_ENGINE_HOSTS=codex,grok \
-		CONTEXT_ENGINE_ROOT="$proj" bash "$here/install-agents.sh" "$skill" >/dev/null
+	HOME="$tmp/home3" PHONON_AGENT=both PHONON_HOSTS=claude,codex,pi,opencode,grok,copilot \
+		PHONON_ROOT="$proj" bash "$here/install-agents.sh" "$skill" >/dev/null
+	HOME="$tmp/home3" PHONON_AGENT=mcp PHONON_HOSTS=codex,grok \
+		PHONON_ROOT="$proj" bash "$here/install-agents.sh" "$skill" >/dev/null
 	python3 - "$proj" <<'PY'
 import json, sys
 root = sys.argv[1]
 mcp = json.load(open(root + "/.mcp.json"))
-entry = mcp["mcpServers"]["context-engine"]
+entry = mcp["mcpServers"]["phonon"]
 assert entry["type"] == "stdio"
-assert entry["command"] == "ace"
+assert entry["command"] == "phonon"
 assert entry["args"] == ["mcp", "--root", root]
 assert mcp["mcpServers"]["other"]["command"] == "true"
 pi = json.load(open(root + "/.pi/mcp.json"))
-assert pi["mcpServers"]["context-engine"]["args"][2] == root
+assert pi["mcpServers"]["phonon"]["args"][2] == root
 op = json.load(open(root + "/opencode.json"))
 assert op["mcp"]["other"]["command"] == ["true"]
-assert op["mcp"]["context-engine"]["command"] == ["ace", "mcp", "--root", root]
-assert op["mcp"]["context-engine"]["enabled"] is True
+assert op["mcp"]["phonon"]["command"] == ["phonon", "mcp", "--root", root]
+assert op["mcp"]["phonon"]["enabled"] is True
 PY
-	test "$(grep -c '\[mcp_servers.context-engine\]' "$proj/.codex/config.toml")" = 1
+	test "$(grep -c '\[mcp_servers.phonon\]' "$proj/.codex/config.toml")" = 1
 	grep -q 'model = "x"' "$proj/.codex/config.toml"
-	grep -q 'command = "ace"' "$proj/.codex/config.toml"
+	grep -q 'command = "phonon"' "$proj/.codex/config.toml"
 	if grep -q '^enabled' "$proj/.codex/config.toml"; then
 		die "codex config gained enabled"
 	fi
 	grep -q '^enabled = true$' "$proj/.grok/config.toml"
-	test -f "$tmp/home3/.agents/skills/context-engine/SKILL.md"
+	test -f "$tmp/home3/.agents/skills/phonon/SKILL.md"
 
 	lone="$tmp/lone"
 	mkdir -p "$lone"
 	lone=$(cd "$lone" && pwd -P)
-	HOME="$tmp/home3" CONTEXT_ENGINE_AGENT=mcp CONTEXT_ENGINE_HOSTS=pi \
-		CONTEXT_ENGINE_BIN="$tmp/context-engine" CONTEXT_ENGINE_ROOT="$lone" \
+	HOME="$tmp/home3" PHONON_AGENT=mcp PHONON_HOSTS=pi \
+		PHONON_BIN="$tmp/phonon" PHONON_ROOT="$lone" \
 		bash "$here/install-agents.sh" "$skill" >/dev/null
-	python3 - "$lone" "$tmp/context-engine" <<'PY'
+	python3 - "$lone" "$tmp/phonon" <<'PY'
 import json, sys
 pi = json.load(open(sys.argv[1] + "/.pi/mcp.json"))
-assert pi["mcpServers"]["context-engine"]["command"] == sys.argv[2]
+assert pi["mcpServers"]["phonon"]["command"] == sys.argv[2]
 PY
 
 	printf '{\n  // note\n  "mcpServers": {}\n}\n' >"$proj/.mcp.json"
-	if HOME="$tmp/home3" CONTEXT_ENGINE_AGENT=mcp CONTEXT_ENGINE_HOSTS=claude \
-		CONTEXT_ENGINE_ROOT="$proj" bash "$here/install-agents.sh" "$skill" >/dev/null; then
+	if HOME="$tmp/home3" PHONON_AGENT=mcp PHONON_HOSTS=claude \
+		PHONON_ROOT="$proj" bash "$here/install-agents.sh" "$skill" >/dev/null; then
 		die "invalid JSON was accepted"
 	fi
 	grep -q note "$proj/.mcp.json"
 
-	HOME="$tmp/home4" CONTEXT_ENGINE_AGENT=skip bash "$here/install-agents.sh" "$skill" >/dev/null
+	HOME="$tmp/home4" PHONON_AGENT=skip bash "$here/install-agents.sh" "$skill" >/dev/null
 	test ! -e "$tmp/home4/.agents"
 
-	if HOME="$tmp/home5" CONTEXT_ENGINE_AGENT=skill CONTEXT_ENGINE_HOSTS=gh \
+	if HOME="$tmp/home5" PHONON_AGENT=skill PHONON_HOSTS=gh \
 		bash "$here/install-agents.sh" "$skill" >/dev/null; then
 		die "unknown agent was accepted"
 	fi
 
-	HOME="$tmp/home6" CONTEXT_ENGINE_AGENT=skill CONTEXT_ENGINE_HOSTS= \
+	HOME="$tmp/home6" PHONON_AGENT=skill PHONON_HOSTS= \
 		bash "$here/install-agents.sh" "$skill" >/dev/null
-	test -f "$tmp/home6/.agents/skills/context-engine/SKILL.md"
+	test -f "$tmp/home6/.agents/skills/phonon/SKILL.md"
 	test ! -e "$tmp/home6/.claude"
 	mkdir -p "$tmp/empty-root"
-	HOME="$tmp/home6" CONTEXT_ENGINE_AGENT=mcp CONTEXT_ENGINE_HOSTS= \
-		CONTEXT_ENGINE_ROOT="$tmp/empty-root" bash "$here/install-agents.sh" "$skill" >/dev/null
+	HOME="$tmp/home6" PHONON_AGENT=mcp PHONON_HOSTS= \
+		PHONON_ROOT="$tmp/empty-root" bash "$here/install-agents.sh" "$skill" >/dev/null
 	test ! -e "$tmp/empty-root/.mcp.json"
 	printf 'ok\n'
 }

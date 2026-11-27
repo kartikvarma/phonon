@@ -1,14 +1,14 @@
-# Context engine
+# Phonon
 
 Status: approved. Four slices, one pull request each, targeting `dev`. `main` is production.
 
-This repository is a new Go module, `context-engine`. One resident process indexes a single worktree and answers path, content, and symbol queries. A CLI and an MCP server are front doors onto one query API. They do not keep their own indexes.
+This repository is a new Go module, `phonon`. One resident process indexes a single worktree and answers path, content, and symbol queries. A CLI and an MCP server are front doors onto one query API. They do not keep their own indexes.
 
 The behavior is specified here and in the component files. It is implemented in this module.
 
 ## Locked decisions
 
-- The process stays up between queries. State for a root lives in `<root>/.context-engine/` and is never walked or committed.
+- The process stays up between queries. State for a root lives in `<root>/.phonon/` and is never walked or committed.
 - The index is in memory. A versioned snapshot on disk is a startup cache. A snapshot that fails to load is discarded and the worktree is indexed again.
 - The daemon listens on a Unix socket in that directory, mode `0600`. It does not open a TCP port.
 - Version one speaks CLI and MCP. It has no HTTP server.
@@ -148,7 +148,7 @@ sequenceDiagram
 ## Packages
 
 ```
-cmd/context-engine
+cmd/phonon
 internal/daemon
 internal/ignore
 internal/index
@@ -160,7 +160,7 @@ internal/query
 internal/mcp
 ```
 
-`cmd/context-engine` builds the `ace` CLI binary (`go build -o ace ./cmd/context-engine`). Subcommands are `daemon`, `find`, `search`, `define`, `callers`, `map`, `status`, and `mcp`.
+`cmd/phonon` builds the `phonon` CLI binary (`go build -o phonon ./cmd/phonon`). Subcommands are `daemon`, `find`, `search`, `define`, `callers`, `map`, `status`, and `mcp`.
 
 ## Threat model
 

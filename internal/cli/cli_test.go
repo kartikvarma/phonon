@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"context-engine/internal/daemon"
+	"phonon/internal/daemon"
 )
 
 func TestMCPHelpAndUnknownFlag(t *testing.T) {
 	var out bytes.Buffer
-	if code := Run([]string{"mcp", "--help"}, &out); code != 0 || !strings.Contains(out.String(), "ace mcp --root PATH") {
+	if code := Run([]string{"mcp", "--help"}, &out); code != 0 || !strings.Contains(out.String(), "phonon mcp --root PATH") {
 		t.Fatalf("exit %d\n%s", code, out.String())
 	}
 	out.Reset()
@@ -164,7 +164,7 @@ func TestDefineTOON(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	for _, want := range []string{"symbols[1]{path,line,kind,sig}:", "  a.go,2,func,func Foo() {}", "Run `ace callers Foo`"} {
+	for _, want := range []string{"symbols[1]{path,line,kind,sig}:", "  a.go,2,func,func Foo() {}", "Run `phonon callers Foo`"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in\n%s", want, text)
 		}
@@ -204,7 +204,7 @@ func shortRoot(t *testing.T) string {
 
 func waitSocket(t *testing.T, root string) {
 	t.Helper()
-	sock := filepath.Join(root, ".context-engine", "daemon.sock")
+	sock := filepath.Join(root, ".phonon", "daemon.sock")
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(sock); err == nil {

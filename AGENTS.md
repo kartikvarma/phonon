@@ -1,4 +1,4 @@
-# context-engine
+# phonon
 
 Local Go engine that indexes one worktree and answers path, content, and symbol queries for agents.
 
@@ -6,7 +6,7 @@ Local Go engine that indexes one worktree and answers path, content, and symbol 
 
 ```sh
 go test ./...
-go build -o ace ./cmd/context-engine
+go build -o phonon ./cmd/phonon
 ```
 
 Symbol extraction loads tree-sitter parsers through cgo and downloads a parser into the user cache the first time a language appears. The pinned pack is tree-sitter-language-pack 1.20.0. Tests must not hit the network. The regex-only path is selected with `-tags notreesitter`:
@@ -15,11 +15,11 @@ Symbol extraction loads tree-sitter parsers through cgo and downloads a parser i
 go test -tags notreesitter ./...
 ```
 
-The design lives in `docs/design.md` and `docs/design/`. The slice plan lives in `changes/context-engine/plan.md`.
+The design lives in `docs/design.md` and `docs/design/`. The slice plan lives in `changes/phonon/plan.md`.
 
 ## Branches
 
-`main` is production. `dev` is the active development branch. Slice pull requests target `dev`. Do not merge into `main` unless the user asks. The remote is `origin`, `https://github.com/kartikvarma/context-engine.git`.
+`main` is production. `dev` is the active development branch. Slice pull requests target `dev`. Do not merge into `main` unless the user asks. The remote is `origin`, `https://github.com/kartikvarma/phonon.git`.
 
 # Harness
 

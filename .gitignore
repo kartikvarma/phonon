@@ -1,9 +1,8 @@
 # Resident index and socket for a worktree. Never walk or commit this.
-.context-engine/
+.phonon/
 
 # Local build output
-/ace
-/context-engine
+/phonon
 *.exe
 *.test
 /bin/

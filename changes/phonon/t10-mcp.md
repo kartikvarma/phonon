@@ -6,7 +6,7 @@
 
 ## Acceptance criteria
 
-- [x]  `context-engine mcp` speaks MCP on stdio and forwards each tool call to the daemon socket.
+- [x]  `phonon mcp` speaks MCP on stdio and forwards each tool call to the daemon socket.
 - [x]  Required methods are `initialize`, `tools/list`, and `tools/call`. Other methods return method-not-found.
 - [x]  Tools are `find`, `search_text`, `define`, `callers`, `map`, and `status`. The tool-result text is the same TOON the CLI prints. The JSON-RPC envelope stays JSON.
 - [x]  `initialize` tells the model to say `message` when it is not `Index ready.`

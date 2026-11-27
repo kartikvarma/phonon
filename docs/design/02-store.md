@@ -93,7 +93,7 @@ An incremental update builds the next snapshot from the previous one: delete the
 
 ## Snapshot on disk
 
-Directory: `<root>/.context-engine/snapshot/`.
+Directory: `<root>/.phonon/snapshot/`.
 
 ```mermaid
 sequenceDiagram
@@ -113,7 +113,7 @@ sequenceDiagram
 
 The manifest `manifest.gob` keeps `version` `1` with `PayloadSHA256` and `phase`. A different version, a truncated file, or a hash mismatch between the manifest and `files.gob` causes `Load` to return false and leave memory empty. `Save` writes a temporary directory beside the snapshot and renames it into place after the payload is flushed, so a crash does not leave a half-written directory that would load.
 
-`manifest.gob` uses `encoding/gob`. The payload `files.gob` uses binary format v2 (`CTXENG\x00\x02` header, deduplicated string arena, fixed-stride file/symbol/edge/trigram tables, and LEB128 delta-varint posting lists). `Load` maps `files.gob` read-only via `unix.Mmap`, verifies its SHA-256 and section bounds, and serves `Snapshot.PostingIDs(gram)` lazily when the trigram table exceeds 4096 entries (while materializing `Snapshot.Postings` for small snapshots).
+`manifest.gob` uses `encoding/gob`. The payload `files.gob` uses binary format v2 (`PHONON\x00\x02` header, deduplicated string arena, fixed-stride file/symbol/edge/trigram tables, and LEB128 delta-varint posting lists). `Load` maps `files.gob` read-only via `unix.Mmap`, verifies its SHA-256 and section bounds, and serves `Snapshot.PostingIDs(gram)` lazily when the trigram table exceeds 4096 entries (while materializing `Snapshot.Postings` for small snapshots).
 
 On mmap-backed snapshots, `Store.Swap` records invalidated base file IDs in an immutable copy-on-write `Bitset` and merges updated file trigrams into an in-memory `delta` map without decoding untouched base postings. `Save` compacts `(base \ deleted) ∪ delta` back into a clean binary v2 payload and swaps large or overlay snapshots to the fresh mapping.
 

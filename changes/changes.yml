@@ -1,6 +1,6 @@
 version: 1
-id: context-engine
-title: Context engine
+id: phonon
+title: Phonon
 kind: new-repo
 status: in_progress
 pr_policy: one_slice_one_pr
@@ -12,19 +12,19 @@ slices:
       - id: t1
         title: Ignore rules and file-list walk
         status: done
-        path: changes/context-engine/t1-ignore-walk.md
+        path: changes/phonon/t1-ignore-walk.md
       - id: t2
         title: File records and the file snapshot
         status: done
-        path: changes/context-engine/t2-file-store.md
+        path: changes/phonon/t2-file-store.md
       - id: t3
         title: Fuzzy path ranking
         status: done
-        path: changes/context-engine/t3-fuzzy.md
+        path: changes/phonon/t3-fuzzy.md
       - id: t4
         title: Daemon, status, and find
         status: done
-        path: changes/context-engine/t4-daemon-find.md
+        path: changes/phonon/t4-daemon-find.md
   - id: search
     status: done
     interfaces: [TrigramIndex, Searcher, QuerySearch]
@@ -32,11 +32,11 @@ slices:
       - id: t5
         title: Trigram postings
         status: done
-        path: changes/context-engine/t5-trigrams.md
+        path: changes/phonon/t5-trigrams.md
       - id: t6
         title: Confirm, snippets, and search
         status: done
-        path: changes/context-engine/t6-search.md
+        path: changes/phonon/t6-search.md
   - id: symbols
     status: done
     interfaces: [GrammarCache, Extractor, Resolver, QueryDefine, QueryCallers, QueryMap]
@@ -44,15 +44,15 @@ slices:
       - id: t7
         title: Regex outline and symbol records
         status: done
-        path: changes/context-engine/t7-regex-outline.md
+        path: changes/phonon/t7-regex-outline.md
       - id: t8
         title: Grammar cache and tree-sitter extraction
         status: done
-        path: changes/context-engine/t8-grammars.md
+        path: changes/phonon/t8-grammars.md
       - id: t9
         title: Define, callers, and map
         status: done
-        path: changes/context-engine/t9-define-callers-map.md
+        path: changes/phonon/t9-define-callers-map.md
   - id: mcp
     status: done
     interfaces: [MCPServer]
@@ -60,7 +60,7 @@ slices:
       - id: t10
         title: Stdio MCP with TOON tool results
         status: done
-        path: changes/context-engine/t10-mcp.md
+        path: changes/phonon/t10-mcp.md
   - id: agent-install
     status: review
     interfaces: [AgentSkill, AgentMCP]
@@ -68,7 +68,7 @@ slices:
       - id: t11
         title: Agent skill and MCP install
         status: done
-        path: changes/context-engine/t11-agent-install.md
+        path: changes/phonon/t11-agent-install.md
   - id: fast-index
     status: done
     interfaces: [TrigramIndex, Index, Store, Searcher, QueryMap]
@@ -76,19 +76,19 @@ slices:
       - id: t12
         title: Flat trigram extraction and single-pass posting swap
         status: done
-        path: changes/context-engine/t12-flat-trigrams-and-swap.md
+        path: changes/phonon/t12-flat-trigrams-and-swap.md
       - id: t13
         title: Single-read parallel build and mtime fast-skip guard
         status: done
-        path: changes/context-engine/t13-single-read-parallel-build.md
+        path: changes/phonon/t13-single-read-parallel-build.md
       - id: t14
         title: Worker buffer reuse, zero-alloc fast reject, and CGo parser pooling
         status: done
-        path: changes/context-engine/t14-worker-buffers-and-pooling.md
+        path: changes/phonon/t14-worker-buffers-and-pooling.md
       - id: t15
         title: Map file and line fields
         status: done
-        path: changes/context-engine/t15-map-fields.md
+        path: changes/phonon/t15-map-fields.md
   - id: mmap-store
     status: done
     interfaces: [Store, MmapBase, Bitset]
@@ -96,8 +96,11 @@ slices:
       - id: t16
         title: Flat binary snapshot codec v2 and unix.Mmap zero-copy postings
         status: done
-        path: changes/context-engine/t16-binary-snapshot-mmap.md
+        path: changes/phonon/t16-binary-snapshot-mmap.md
       - id: t17
         title: LSM dirty overlay for O(1) incremental watch swaps
         status: done
-        path: changes/context-engine/t17-lsm-dirty-overlay.md
+        path: changes/phonon/t17-lsm-dirty-overlay.md
+  - id: rebrand
+    status: done
+    interfaces: [CLI, Daemon, Store, GrammarCache, MCPServer, AgentSkill, AgentMCP]

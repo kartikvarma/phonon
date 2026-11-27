@@ -7,7 +7,7 @@
 ## Acceptance criteria
 
 - [x] Ignore rules are implemented in-process. The walk does not shell out to `git`.
-- [x] The walk skips `.git`, `.hg`, `.svn`, and `.context-engine`, and does not follow symlinks.
+- [x] The walk skips `.git`, `.hg`, `.svn`, and `.phonon`, and does not follow symlinks.
 - [x] A file larger than 8 MiB, or with a NUL in the first 8192 bytes, is listed and is not hashed.
 - [x] Paths are relative to the absolute worktree root and use slashes.
 

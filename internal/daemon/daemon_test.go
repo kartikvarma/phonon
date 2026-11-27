@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"context-engine/internal/mcp"
-	"context-engine/internal/query"
-	"context-engine/internal/store"
-	"context-engine/internal/symbols"
+	"phonon/internal/mcp"
+	"phonon/internal/query"
+	"phonon/internal/store"
+	"phonon/internal/symbols"
 )
 
 func TestFindAfterBuild(t *testing.T) {
@@ -114,7 +114,7 @@ func TestSocketModeAndRoundTrip(t *testing.T) {
 	defer cancel()
 	errc := make(chan error, 1)
 	go func() { errc <- Serve(ctx, root) }()
-	sock := filepath.Join(root, ".context-engine", "daemon.sock")
+	sock := filepath.Join(root, ".phonon", "daemon.sock")
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		if _, err := os.Stat(sock); err == nil {
@@ -296,7 +296,7 @@ func TestBadSnapshotIsRebuilt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	snap := filepath.Join(root, ".context-engine", "snapshot")
+	snap := filepath.Join(root, ".phonon", "snapshot")
 	if err := os.MkdirAll(snap, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +330,7 @@ func TestServeRefusesSymlinkedStateDir(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(root, ".context-engine")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(root, ".phonon")); err != nil {
 		t.Fatal(err)
 	}
 	if err := Serve(t.Context(), root); err == nil {
@@ -360,7 +360,7 @@ func TestServeRefusesSymlinkedStateDir(t *testing.T) {
 
 func TestPidSymlinkIsNotFollowed(t *testing.T) {
 	root := shortRoot(t)
-	if err := os.Mkdir(filepath.Join(root, ".context-engine"), 0o700); err != nil {
+	if err := os.Mkdir(filepath.Join(root, ".phonon"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	victim := filepath.Join(root, "victim.txt")
@@ -368,14 +368,14 @@ func TestPidSymlinkIsNotFollowed(t *testing.T) {
 	if err := os.WriteFile(victim, []byte(secret), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(victim, filepath.Join(root, ".context-engine", "daemon.pid")); err != nil {
+	if err := os.Symlink(victim, filepath.Join(root, ".phonon", "daemon.pid")); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	errc := make(chan error, 1)
 	go func() { errc <- Serve(ctx, root) }()
-	sock := filepath.Join(root, ".context-engine", "daemon.sock")
+	sock := filepath.Join(root, ".phonon", "daemon.sock")
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		if _, err := os.Stat(sock); err == nil {
@@ -398,7 +398,7 @@ func TestPidSymlinkIsNotFollowed(t *testing.T) {
 	if string(body) != secret {
 		t.Fatalf("victim changed to %q", body)
 	}
-	pidInfo, err := os.Lstat(filepath.Join(root, ".context-engine", "daemon.pid"))
+	pidInfo, err := os.Lstat(filepath.Join(root, ".phonon", "daemon.pid"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +656,7 @@ func TestDaemonLogAndTelemetry(t *testing.T) {
 		t.Fatalf("expected unreadable file to increment Errors, got %+v", resp.Status)
 	}
 
-	logPath := filepath.Join(root, ".context-engine", "daemon.log")
+	logPath := filepath.Join(root, ".phonon", "daemon.log")
 	raw, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatalf("read daemon.log: %v", err)

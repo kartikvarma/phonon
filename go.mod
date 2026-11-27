@@ -1,4 +1,4 @@
-module context-engine
+module phonon
 
 go 1.26
 

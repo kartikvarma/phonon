@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"context-engine/internal/store"
+	"phonon/internal/store"
 )
 
 func TestBasenameBeatsDirectoryGaps(t *testing.T) {
