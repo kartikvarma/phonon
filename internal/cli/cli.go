@@ -41,6 +41,8 @@ func Run(args []string, stdout io.Writer) int {
 		return runMap(args[1:], stdout)
 	case "pack":
 		return runPack(args[1:], stdout)
+	case "tokens":
+		return runTokens(args[1:], stdout)
 	case "status":
 		return runStatus(args[1:], stdout, false)
 	case "mcp":
@@ -411,6 +413,59 @@ func runPack(args []string, stdout io.Writer) int {
 	return writeResp(stdout, resp, *asJSON, query.FormatPack(resp, splitFields(*fields)))
 }
 
+func runTokens(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "root", "format", "dtype", "tokens", "tokenizer")
+	if code := rejectUnknown(args, stdout, "root", "format", "dtype", "tokens", "tokenizer", "prune", "partial", "json", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("tokens", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	format := fs.String("format", "ids", "export format (ids or vec)")
+	dtype := fs.String("dtype", "fp16", "vector dtype (fp16 or int8)")
+	tokens := fs.Int("tokens", 0, "token budget")
+	tokenizer := fs.String("tokenizer", "", "tokenizer name or path")
+	prune := fs.Bool("prune", false, "strip comment lines and extra blank lines")
+	partial := fs.Bool("partial", false, "export before symbols finish")
+	asJSON := fs.Bool("json", false, "print the socket object")
+	help := fs.Bool("help", false, "show flags")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, tokensHelp)
+			return 0
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, tokensHelp)
+		return 0
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return rootMissing(stdout)
+	}
+	if *tokens < 0 {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: "tokens must be non-negative"}}))
+		return 1
+	}
+	resp, err := query.Call(root, query.Request{
+		Op:        "tokens",
+		Query:     strings.Join(fs.Args(), " "),
+		Format:    *format,
+		DType:     *dtype,
+		Budget:    *tokens,
+		Tokenizer: *tokenizer,
+		Prune:     *prune,
+		Partial:   *partial,
+	})
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
+		return 1
+	}
+	return writeResp(stdout, resp, *asJSON, query.FormatTokens(resp))
+}
+
 func writeResp(stdout io.Writer, resp query.Response, asJSON bool, text string) int {
 	if asJSON {
 		enc := json.NewEncoder(stdout)
@@ -548,6 +603,7 @@ phonon define NAME [--root PATH] [--fields LIST] [--json]
 phonon callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
 phonon map [QUERY] [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--fields LIST] [--json]
 phonon pack QUERY [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--prune] [--focal N] [--partial] [--fields LIST] [--json]
+phonon tokens QUERY [--root PATH] [--format ids|vec] [--dtype fp16|int8] [--tokens N] [--tokenizer NAME|PATH] [--prune] [--partial] [--json]
 phonon status [--root PATH] [--json]
 phonon mcp --root PATH
 phonon daemon --root PATH
@@ -563,6 +619,9 @@ const mapHelp = `phonon map [QUERY] [--root PATH] [--tokens N] [--tokenizer NAME
 `
 
 const packHelp = `phonon pack QUERY [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--prune] [--focal N] [--partial] [--fields LIST] [--json]
+`
+
+const tokensHelp = `phonon tokens QUERY [--root PATH] [--format ids|vec] [--dtype fp16|int8] [--tokens N] [--tokenizer NAME|PATH] [--prune] [--partial] [--json]
 `
 
 const findHelp = `phonon find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]

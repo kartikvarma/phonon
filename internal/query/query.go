@@ -132,20 +132,43 @@ type PackResult struct {
 	Peripheral []PackPeripheral `json:"peripheral"`
 }
 
+// TokenSpan maps a contiguous slice of token IDs to a source chunk.
+type TokenSpan struct {
+	Tier       int    `json:"tier"`
+	SymbolID   uint64 `json:"symbolId,omitempty"`
+	Path       string `json:"path"`
+	StartLine  int    `json:"startLine,omitempty"`
+	EndLine    int    `json:"endLine,omitempty"`
+	StartToken int    `json:"startToken"`
+	EndToken   int    `json:"endToken"`
+	ChunkHash  string `json:"chunkHash"`
+}
+
+// TokensResult is the wire payload for the tokens operation.
+type TokensResult struct {
+	Format     string      `json:"format"`
+	Tokenizer  string      `json:"tokenizer"`
+	Budget     int         `json:"budget"`
+	TokensUsed int         `json:"tokensUsed"`
+	IDs        []uint32    `json:"ids"`
+	Spans      []TokenSpan `json:"spans"`
+}
+
 // Response is the socket success or failure object.
 type Response struct {
-	OK        bool        `json:"ok"`
-	Partial   bool        `json:"partial"`
-	Scanned   bool        `json:"scanned,omitempty"`
-	Truncated bool        `json:"truncated"`
-	Hits      []Hit       `json:"hits,omitempty"`
-	Symbols   []Ref       `json:"symbols,omitempty"`
-	Edges     []Ref       `json:"edges,omitempty"`
-	Ambiguous []Ref       `json:"ambiguous,omitempty"`
-	Lines     []string    `json:"lines,omitempty"`
-	Pack      *PackResult `json:"pack,omitempty"`
-	Status    Status      `json:"status"`
-	Error     *Error      `json:"error,omitempty"`
+	OK        bool          `json:"ok"`
+	Partial   bool          `json:"partial"`
+	Scanned   bool          `json:"scanned,omitempty"`
+	Truncated bool          `json:"truncated"`
+	Hits      []Hit         `json:"hits,omitempty"`
+	Symbols   []Ref         `json:"symbols,omitempty"`
+	Edges     []Ref         `json:"edges,omitempty"`
+	Ambiguous []Ref         `json:"ambiguous,omitempty"`
+	Lines     []string      `json:"lines,omitempty"`
+	Pack      *PackResult   `json:"pack,omitempty"`
+	Tokens    *TokensResult `json:"tokens,omitempty"`
+	Status    Status        `json:"status"`
+	Error     *Error        `json:"error,omitempty"`
 }
 
 // WriteFrame writes a 4-byte big-endian length and a JSON payload.
@@ -538,6 +561,44 @@ func escapeCodeCell(cell string) string {
 		return strconv.Quote(cell)
 	}
 	return cell
+}
+
+// FormatTokens renders exported token IDs and spans in TOON.
+func FormatTokens(resp Response) string {
+	tok := resp.Tokens
+	if tok == nil {
+		tok = &TokensResult{}
+	}
+	var b strings.Builder
+	b.WriteString(header(resp))
+	fmt.Fprintf(&b, "format: %s\n", tok.Format)
+	fmt.Fprintf(&b, "tokenizer: %s\n", tok.Tokenizer)
+	fmt.Fprintf(&b, "tokens: %d/%d\n", tok.TokensUsed, tok.Budget)
+
+	spanRows := make([][]string, len(tok.Spans))
+	for i, sp := range tok.Spans {
+		spanRows[i] = []string{
+			fmt.Sprintf("%d", sp.Tier),
+			sp.Path,
+			fmt.Sprintf("%d", sp.StartToken),
+			fmt.Sprintf("%d", sp.EndToken),
+			sp.ChunkHash,
+		}
+	}
+	b.WriteString(table("spans", []string{"tier", "path", "startToken", "endToken", "chunkHash"}, spanRows))
+	if len(tok.IDs) == 0 {
+		b.WriteString("ids[0]:\n")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "ids[%d]: ", len(tok.IDs))
+	for i, id := range tok.IDs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d", id)
+	}
+	b.WriteByte('\n')
+	return b.String()
 }
 
 func mapCols(fields []string) []string {

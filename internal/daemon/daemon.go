@@ -179,6 +179,8 @@ func (d *Daemon) Handle(ctx context.Context, req query.Request) query.Response {
 		return d.symbolMap(ctx, req)
 	case "pack":
 		return d.pack(ctx, req)
+	case "tokens":
+		return d.exportTokens(ctx, req)
 	default:
 		return d.fail("invalid_query", "unknown operation")
 	}
@@ -1163,6 +1165,70 @@ func packToWire(res tokens.PackResult) *query.PackResult {
 		Neighbors:  neighbors,
 		Peripheral: peripheral,
 	}
+}
+
+func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Response {
+	if req.Budget < 0 {
+		return d.fail("invalid_query", "tokens must be non-negative")
+	}
+	if req.Focal < 0 || req.Focal > 100 {
+		return d.fail("invalid_query", "focal must be between 0 and 100")
+	}
+	if req.DType != "" && req.DType != "fp16" && req.DType != "int8" {
+		return d.fail("invalid_query", "unsupported dtype: "+req.DType)
+	}
+	tok, err := tokens.Open(req.Tokenizer)
+	if err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
+	if !req.Partial {
+		if err := d.waitSymbols(ctx); err != nil {
+			return d.waitErr(err, "symbol index is not ready")
+		}
+	} else {
+		if err := d.waitReady(ctx); err != nil {
+			return d.waitErr(err, "file list is not published")
+		}
+	}
+	resp := d.statusResponse(true)
+	resp.OK = true
+	view := d.store.View()
+	exp := &tokens.TokenExporter{Tokenizer: tok}
+	res, err := exp.Export(ctx, view, nil, req.Query, tokens.ExportOpts{
+		Root:      d.root,
+		Format:    req.Format,
+		DType:     req.DType,
+		Budget:    req.Budget,
+		FocalPct:  req.Focal,
+		Prune:     req.Prune,
+		Tokenizer: tok,
+	})
+	if err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
+	spans := make([]query.TokenSpan, len(res.Spans))
+	for i, sp := range res.Spans {
+		spans[i] = query.TokenSpan{
+			Tier:       sp.Tier,
+			SymbolID:   sp.SymbolID,
+			Path:       sp.Path,
+			StartLine:  sp.StartLine,
+			EndLine:    sp.EndLine,
+			StartToken: sp.StartToken,
+			EndToken:   sp.EndToken,
+			ChunkHash:  sp.ChunkHash,
+		}
+	}
+	resp.Partial = resp.Partial || res.Partial
+	resp.Tokens = &query.TokensResult{
+		Format:     res.Format,
+		Tokenizer:  res.Tokenizer,
+		Budget:     res.Budget,
+		TokensUsed: res.TokensUsed,
+		IDs:        res.IDs,
+		Spans:      spans,
+	}
+	return resp
 }
 
 func (d *Daemon) waitSymbols(ctx context.Context) error {
