@@ -715,3 +715,24 @@ func TestDaemonMapUsesExactBPETokens(t *testing.T) {
 		t.Fatalf("expected only sig1 within exact BPE budget %d (cost1=%d cost2=%d), got %q", budget, cost1, cost2, resp.Lines)
 	}
 }
+
+func TestDaemonRejectsRelativeTokenizerPath(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nfunc Hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"map", "pack", "tokens"} {
+		resp := d.Handle(t.Context(), query.Request{
+			Op:        op,
+			Query:     "Hello",
+			Tokenizer: "./tokenizer.json",
+		})
+		if resp.OK || resp.Error == nil || resp.Error.Code != "invalid_query" {
+			t.Fatalf("%s with relative tokenizer: expected invalid_query, got %+v", op, resp)
+		}
+	}
+}

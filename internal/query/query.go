@@ -11,9 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"strconv"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -495,19 +496,19 @@ func FormatPack(resp Response, fields []string) string {
 		}
 		focalRows[i] = row
 	}
-	b.WriteString(packTable("focal", cols, focalRows))
+	b.WriteString(toonTable("focal", cols, focalRows))
 
 	neighborRows := make([][]string, len(pack.Neighbors))
 	for i, item := range pack.Neighbors {
 		neighborRows[i] = []string{item.Path, fmt.Sprintf("%d", item.Line), item.Kind, item.Sig}
 	}
-	b.WriteString(table("neighbors", []string{"path", "line", "kind", "sig"}, neighborRows))
+	b.WriteString(toonTable("neighbors", []string{"path", "line", "kind", "sig"}, neighborRows))
 
 	periphRows := make([][]string, len(pack.Peripheral))
 	for i, item := range pack.Peripheral {
 		periphRows[i] = []string{item.Path, item.Symbols}
 	}
-	b.WriteString(table("peripheral", []string{"path", "symbols"}, periphRows))
+	b.WriteString(toonTable("peripheral", []string{"path", "symbols"}, periphRows))
 	b.WriteString(list("help", []string{"Run `phonon callers <name>`"}))
 	return b.String()
 }
@@ -533,7 +534,7 @@ func packFocalCols(fields []string) []string {
 	return cols
 }
 
-func packTable(name string, cols []string, rows [][]string) string {
+func toonTable(name string, cols []string, rows [][]string) string {
 	if len(rows) == 0 {
 		return fmt.Sprintf("%s[0]:\n", name)
 	}
@@ -545,22 +546,73 @@ func packTable(name string, cols []string, rows [][]string) string {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			if cols[i] == "code" {
-				b.WriteString(escapeCodeCell(cell))
-			} else {
-				b.WriteString(escapeCell(cell))
-			}
+			b.WriteString(EscapeTOON(cell))
 		}
 		b.WriteByte('\n')
 	}
 	return b.String()
 }
 
-func escapeCodeCell(cell string) string {
-	if strings.ContainsAny(cell, ",\"\n\r\t") {
-		return strconv.Quote(cell)
+// EscapeTOON quotes and escapes a TOON table cell per TOON string rules
+// (quoting empty strings, leading/trailing spaces, delimiters/brackets/colons/
+// hashes/backslashes, and controls using only \", \\, \n, \r, \t, \u00xx).
+func EscapeTOON(cell string) string {
+	if !needsTOONQuote(cell) {
+		return cell
 	}
-	return cell
+	var b strings.Builder
+	b.Grow(len(cell) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(cell); {
+		r, w := utf8.DecodeRuneInString(cell[i:])
+		if r == utf8.RuneError && w == 1 {
+			b.WriteString(`\ufffd`)
+			i++
+			continue
+		}
+		switch r {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+		i += w
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func needsTOONQuote(cell string) bool {
+	if cell == "" || !utf8.ValidString(cell) {
+		return true
+	}
+	first, _ := utf8.DecodeRuneInString(cell)
+	last, _ := utf8.DecodeLastRuneInString(cell)
+	if unicode.IsSpace(first) || unicode.IsSpace(last) {
+		return true
+	}
+	for _, r := range cell {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+		switch r {
+		case ',', '"', '{', '}', '[', ']', ':', '\\', '#':
+			return true
+		}
+	}
+	return false
 }
 
 // FormatTokens renders exported token IDs and spans in TOON.
@@ -585,7 +637,7 @@ func FormatTokens(resp Response) string {
 			sp.ChunkHash,
 		}
 	}
-	b.WriteString(table("spans", []string{"tier", "path", "startToken", "endToken", "chunkHash"}, spanRows))
+	b.WriteString(toonTable("spans", []string{"tier", "path", "startToken", "endToken", "chunkHash"}, spanRows))
 	if len(tok.IDs) == 0 {
 		b.WriteString("ids[0]:\n")
 		return b.String()

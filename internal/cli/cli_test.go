@@ -267,6 +267,24 @@ func TestPackAndTokensCLI(t *testing.T) {
 	if code := Run([]string{"tokens", "Foo", "--nope"}, &out); code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
 		t.Fatalf("tokens unknown flag exit %d\n%s", code, out.String())
 	}
+
+	// Relative --tokenizer path is resolved against the client's working directory.
+	clientDir := t.TempDir()
+	tokJSON := `{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2," ":3},"merges":[]}}`
+	if err := os.WriteFile(filepath.Join(clientDir, "local_tok.json"), []byte(tokJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(clientDir)
+
+	out.Reset()
+	if code := Run([]string{"pack", "Foo", "--tokenizer", "./local_tok.json", "--root", root}, &out); code != 0 || !strings.Contains(out.String(), "tokenizer: local_tok.json") {
+		t.Fatalf("pack relative tokenizer exit %d\n%s", code, out.String())
+	}
+
+	out.Reset()
+	if code := Run([]string{"tokens", "Foo", "--tokenizer", "./local_tok.json", "--root", root}, &out); code != 0 || !strings.Contains(out.String(), "tokenizer: local_tok.json") {
+		t.Fatalf("tokens relative tokenizer exit %d\n%s", code, out.String())
+	}
 }
 
 func shortRoot(t *testing.T) string {

@@ -11,6 +11,7 @@ import (
 
 	"phonon/internal/fuzzy"
 	"phonon/internal/index"
+	"phonon/internal/query"
 	"phonon/internal/search"
 	"phonon/internal/store"
 	"phonon/internal/symbols"
@@ -34,11 +35,12 @@ type VectorHit struct {
 
 // PackOpts controls 3-tier context packing.
 type PackOpts struct {
-	Root      string
-	Budget    int
-	FocalPct  int
-	Prune     bool
-	Tokenizer Tokenizer
+	Root           string
+	Budget         int
+	FocalPct       int
+	Prune          bool
+	Tokenizer      Tokenizer
+	FrameForExport bool
 }
 
 // FocalItem is a Tier 1 symbol with its source body.
@@ -71,10 +73,11 @@ type NeighborItem struct {
 
 // PeripheralItem is a Tier 3 file summary listing remaining symbols.
 type PeripheralItem struct {
-	FileID  uint32
-	Path    string
-	Symbols []string
-	Tokens  int
+	FileID    uint32
+	Path      string
+	Symbols   []string
+	Tokens    int
+	ChunkHash string
 }
 
 // PackResult is the exact-budgeted 3-tier context selection.
@@ -296,22 +299,37 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 
 	used := 0
 	var focal []FocalItem
+	var focalCosts []int
 	inTier1 := make(map[uint64]bool)
 	tier1Files := make(map[uint32]bool)
 
+	measureFocal := func(path string, startLine, endLine int, kind, name, code string) (bodyTokens, emittedCost int, hash string) {
+		bodyTokens = tok.Count(code)
+		if bodyTokens < 1 && code != "" {
+			bodyTokens = 1
+		}
+		framed := formatFocalChunk(path, startLine, endLine, code)
+		hash = canonicalChunkHash(framed)
+		if opts.FrameForExport {
+			emittedCost = len(tok.Encode(framed))
+		} else {
+			emittedCost = tok.Count(formatFocalTOONRow(path, startLine, kind, name, bodyTokens, code))
+		}
+		if emittedCost < 1 {
+			emittedCost = 1
+		}
+		return bodyTokens, emittedCost, hash
+	}
+
 	for _, cand := range candidates {
 		code, endLine := extractSymbolCode(cand.sym, cand.path, byFile[cand.sym.FileID], readLines(cand.path), opts.Prune)
-		cost := tok.Count(code)
-		if cost < 1 {
-			cost = 1
-		}
+		bodyTokens, cost, hash := measureFocal(cand.path, cand.sym.StartLine, endLine, cand.sym.Kind, cand.sym.Name, code)
 		if len(focal) == 0 {
 			if cost > budget {
-				code = truncateToTokens(tok, code, budget)
-				cost = tok.Count(code)
-				if cost < 1 {
-					cost = 1
-				}
+				code, bodyTokens, cost, hash = fitFocalToBudget(tok, cand.path, cand.sym.StartLine, endLine, cand.sym.Kind, cand.sym.Name, code, budget, opts.FrameForExport)
+			}
+			if cost > budget {
+				break
 			}
 			focal = append(focal, FocalItem{
 				SymbolID:  cand.sym.ID,
@@ -321,10 +339,11 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 				EndLine:   endLine,
 				Kind:      cand.sym.Kind,
 				Name:      cand.sym.Name,
-				Tokens:    cost,
-				ChunkHash: chunkDigest(cand.path, cand.sym.Kind, cand.sym.Name, code),
+				Tokens:    bodyTokens,
+				ChunkHash: hash,
 				Code:      code,
 			})
+			focalCosts = append(focalCosts, cost)
 			used += cost
 			inTier1[cand.sym.ID] = true
 			tier1Files[cand.sym.FileID] = true
@@ -341,16 +360,16 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 			EndLine:   endLine,
 			Kind:      cand.sym.Kind,
 			Name:      cand.sym.Name,
-			Tokens:    cost,
-			ChunkHash: chunkDigest(cand.path, cand.sym.Kind, cand.sym.Name, code),
+			Tokens:    bodyTokens,
+			ChunkHash: hash,
 			Code:      code,
 		})
+		focalCosts = append(focalCosts, cost)
 		used += cost
 		inTier1[cand.sym.ID] = true
 		tier1Files[cand.sym.FileID] = true
 	}
 
-	// Tier 2: 1-hop callers, callees, and declarations in imported/importing files.
 	neighborIDs := map[uint64]bool{}
 	neighborFiles := map[uint32]bool{}
 	for _, edge := range view.Edges {
@@ -408,19 +427,30 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 	t2Cap := budget * neighborPct / 100
 	t2Used := 0
 	var neighbors []NeighborItem
+	var neighborCosts []int
 	inTier2 := make(map[uint64]bool)
 	for _, sym := range neighborSyms {
-		cost := tok.Count(sym.Sig)
+		rel := pathOf[sym.FileID]
+		endLine := sym.EndLine
+		if endLine < sym.StartLine {
+			endLine = sym.StartLine
+		}
+		sigTokens := tok.Count(sym.Sig)
+		if sigTokens < 1 {
+			sigTokens = 1
+		}
+		framed := formatNeighborChunk(rel, sym.StartLine, sym.Sig)
+		var cost int
+		if opts.FrameForExport {
+			cost = len(tok.Encode(framed))
+		} else {
+			cost = tok.Count(formatNeighborTOONRow(rel, sym.StartLine, sym.Kind, sym.Sig))
+		}
 		if cost < 1 {
 			cost = 1
 		}
 		if t2Used+cost > t2Cap || used+cost > budget {
 			continue
-		}
-		rel := pathOf[sym.FileID]
-		endLine := sym.EndLine
-		if endLine < sym.StartLine {
-			endLine = sym.StartLine
 		}
 		neighbors = append(neighbors, NeighborItem{
 			SymbolID:  sym.ID,
@@ -431,15 +461,15 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 			Kind:      sym.Kind,
 			Name:      sym.Name,
 			Sig:       sym.Sig,
-			Tokens:    cost,
-			ChunkHash: chunkDigest(rel, sym.Kind, sym.Name, sym.Sig),
+			Tokens:    sigTokens,
+			ChunkHash: canonicalChunkHash(framed),
 		})
+		neighborCosts = append(neighborCosts, cost)
 		t2Used += cost
 		used += cost
 		inTier2[sym.ID] = true
 	}
 
-	// Tier 3: remaining high-PageRank files and symbol summaries.
 	sort.Slice(fileIDs, func(i, j int) bool {
 		if fileRank[fileIDs[i]] != fileRank[fileIDs[j]] {
 			return fileRank[fileIDs[i]] > fileRank[fileIDs[j]]
@@ -447,6 +477,7 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 		return pathOf[fileIDs[i]] < pathOf[fileIDs[j]]
 	})
 	var peripheral []PeripheralItem
+	var periphCosts []int
 	for _, fid := range fileIDs {
 		var names []string
 		for _, sym := range byFile[fid] {
@@ -463,7 +494,17 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 		}
 		rel := pathOf[fid]
 		summary := rel + ":" + strings.Join(names, ";")
-		cost := tok.Count(summary)
+		metaTokens := tok.Count(summary)
+		if metaTokens < 1 {
+			metaTokens = 1
+		}
+		framed := formatPeripheralChunk(rel, names)
+		var cost int
+		if opts.FrameForExport {
+			cost = len(tok.Encode(framed))
+		} else {
+			cost = tok.Count(formatPeripheralTOONRow(rel, names))
+		}
 		if cost < 1 {
 			cost = 1
 		}
@@ -471,54 +512,51 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 			continue
 		}
 		peripheral = append(peripheral, PeripheralItem{
-			FileID:  fid,
-			Path:    rel,
-			Symbols: names,
-			Tokens:  cost,
+			FileID:    fid,
+			Path:      rel,
+			Symbols:   names,
+			Tokens:    metaTokens,
+			ChunkHash: canonicalChunkHash(framed),
 		})
+		periphCosts = append(periphCosts, cost)
 		used += cost
 	}
 
-	// Final budget guard: drop Tier 3, then Tier 2, then extra Tier 1, then truncate Tier 1[0].
-	sumUsed := func() int {
+	sumSlice := func(xs []int) int {
 		total := 0
-		for _, item := range focal {
-			total += item.Tokens
-		}
-		for _, item := range neighbors {
-			total += item.Tokens
-		}
-		for _, item := range peripheral {
-			total += item.Tokens
+		for _, x := range xs {
+			total += x
 		}
 		return total
 	}
-	used = sumUsed()
+	used = sumSlice(focalCosts) + sumSlice(neighborCosts) + sumSlice(periphCosts)
 	for used > budget && len(peripheral) > 0 {
-		last := peripheral[len(peripheral)-1]
 		peripheral = peripheral[:len(peripheral)-1]
-		used -= last.Tokens
+		used -= periphCosts[len(periphCosts)-1]
+		periphCosts = periphCosts[:len(periphCosts)-1]
 	}
 	for used > budget && len(neighbors) > 0 {
-		last := neighbors[len(neighbors)-1]
 		neighbors = neighbors[:len(neighbors)-1]
-		used -= last.Tokens
+		used -= neighborCosts[len(neighborCosts)-1]
+		neighborCosts = neighborCosts[:len(neighborCosts)-1]
 	}
 	for used > budget && len(focal) > 1 {
-		last := focal[len(focal)-1]
 		focal = focal[:len(focal)-1]
-		used -= last.Tokens
+		used -= focalCosts[len(focalCosts)-1]
+		focalCosts = focalCosts[:len(focalCosts)-1]
 	}
 	if used > budget && len(focal) == 1 {
-		code := truncateToTokens(tok, focal[0].Code, budget)
-		cost := tok.Count(code)
-		if cost < 1 && code != "" {
-			cost = 1
+		f0 := &focal[0]
+		code, bodyTokens, cost, hash := fitFocalToBudget(tok, f0.Path, f0.StartLine, f0.EndLine, f0.Kind, f0.Name, f0.Code, budget, opts.FrameForExport)
+		if cost > budget {
+			focal = nil
+			used = 0
+		} else {
+			f0.Code = code
+			f0.Tokens = bodyTokens
+			f0.ChunkHash = hash
+			used = cost
 		}
-		focal[0].Code = code
-		focal[0].Tokens = cost
-		focal[0].ChunkHash = chunkDigest(focal[0].Path, focal[0].Kind, focal[0].Name, code)
-		used = cost
 	}
 
 	return PackResult{
@@ -533,6 +571,76 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 		Neighbors:  neighbors,
 		Peripheral: peripheral,
 	}
+}
+
+func formatFocalChunk(path string, startLine, endLine int, code string) string {
+	return fmt.Sprintf("// %s:%d-%d\n%s\n", path, startLine, endLine, code)
+}
+
+func formatNeighborChunk(path string, startLine int, sig string) string {
+	return fmt.Sprintf("// %s:%d\n%s\n", path, startLine, sig)
+}
+
+func formatPeripheralChunk(path string, symbols []string) string {
+	return fmt.Sprintf("// %s: %s\n", path, strings.Join(symbols, "; "))
+}
+
+func canonicalChunkHash(framed string) string {
+	sum := sha256.Sum256([]byte(framed))
+	return hex.EncodeToString(sum[:])
+}
+
+func formatFocalTOONRow(path string, line int, kind, name string, bodyTokens int, code string) string {
+	return fmt.Sprintf("  %s,%d,%s,%s,%d,%s\n",
+		query.EscapeTOON(path), line, query.EscapeTOON(kind), query.EscapeTOON(name), bodyTokens, query.EscapeTOON(code))
+}
+
+func formatNeighborTOONRow(path string, line int, kind, sig string) string {
+	return fmt.Sprintf("  %s,%d,%s,%s\n",
+		query.EscapeTOON(path), line, query.EscapeTOON(kind), query.EscapeTOON(sig))
+}
+
+func formatPeripheralTOONRow(path string, symbols []string) string {
+	return fmt.Sprintf("  %s,%s\n",
+		query.EscapeTOON(path), query.EscapeTOON(strings.Join(symbols, ";")))
+}
+
+func fitFocalToBudget(tok Tokenizer, path string, startLine, endLine int, kind, name, code string, budget int, frameForExport bool) (string, int, int, string) {
+	measure := func(c string) (int, int, string) {
+		bt := tok.Count(c)
+		if bt < 1 && c != "" {
+			bt = 1
+		}
+		framed := formatFocalChunk(path, startLine, endLine, c)
+		var cost int
+		if frameForExport {
+			cost = len(tok.Encode(framed))
+		} else {
+			cost = tok.Count(formatFocalTOONRow(path, startLine, kind, name, bt, c))
+		}
+		if cost < 1 && c != "" {
+			cost = 1
+		}
+		return bt, cost, canonicalChunkHash(framed)
+	}
+
+	bt, cost, hash := measure(code)
+	if cost <= budget {
+		return code, bt, cost, hash
+	}
+	_, overhead, _ := measure("")
+	targetBody := budget - overhead
+	if targetBody < 0 {
+		targetBody = 0
+	}
+	trimmed := truncateToTokens(tok, code, targetBody)
+	bt, cost, hash = measure(trimmed)
+	for cost > budget && targetBody > 0 {
+		targetBody--
+		trimmed = truncateToTokens(tok, trimmed, targetBody)
+		bt, cost, hash = measure(trimmed)
+	}
+	return trimmed, bt, cost, hash
 }
 
 func extractSymbolCode(sym store.Symbol, relPath string, fileSyms []store.Symbol, lines []string, prune bool) (string, int) {
@@ -643,11 +751,6 @@ func truncateToTokens(tok Tokenizer, text string, maxTokens int) string {
 		s = tok.Decode(ids)
 	}
 	return s
-}
-
-func chunkDigest(path, kind, name, body string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s", path, kind, name, body)))
-	return hex.EncodeToString(sum[:])
 }
 
 func queryTerms(q string) []string {

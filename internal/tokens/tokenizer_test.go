@@ -155,7 +155,130 @@ func TestHFTokenizerJSON(t *testing.T) {
 		t.Fatalf("pair merges Decode = %q", tok2.Decode(ids2))
 	}
 
-	// 3) Error cases: missing file and unsupported model type.
+	// 3) Real ByteLevel sequence (Split GPT-2 regex + ByteLevel use_regex=false):
+	// contractions ("don't"), repeated whitespace ("a  b"), multibyte UTF-8,
+	// single-occurrence BPE merge ordering (["a","b","a","b"] -> ["aba","b"]),
+	// and unknown byte-level rune fallback via <0xHH> / <unk>.
+	realPath := filepath.Join(dir, "real_bytelevel.json")
+	realJSON := `{
+  "added_tokens": [
+    {"id": 0, "content": "<unk>", "special": true}
+  ],
+  "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+      {
+        "type": "Split",
+        "pattern": {"Regex": "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"},
+        "behavior": "Isolated",
+        "invert": false
+      },
+      {
+        "type": "ByteLevel",
+        "add_prefix_space": false,
+        "use_regex": false
+      }
+    ]
+  },
+  "decoder": {"type": "ByteLevel"},
+  "model": {
+    "type": "BPE",
+    "unk_token": "<unk>",
+    "vocab": {
+      "<unk>": 0,
+      "d": 1, "o": 2, "n": 3, "'": 4, "t": 5, "a": 6, "b": 7,
+      "Ġ": 8, "c": 9, "f": 10, "é": 11,
+      "don": 12, "'t": 13,
+      "Ġa": 14, "Ġb": 15,
+      "ab": 16, "aba": 17,
+      "caf": 18, "Ã": 19, "©": 20,
+      "<0x20>": 21,
+      "Ä": 22, "£": 23
+    },
+    "merges": [
+      "ab a",
+      "a b",
+      "d o",
+      "do n",
+      "' t",
+      "Ġ a",
+      "Ġ b",
+      "c a",
+      "ca f"
+    ]
+  }
+}`
+	if err := os.WriteFile(realPath, []byte(realJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	realTok, err := Open(realPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", realPath, err)
+	}
+	// Contraction: "don't" splits into "don" (12) + "'t" (13), not "don"+"'"+"t".
+	if got := realTok.Encode("don't"); !reflect.DeepEqual(got, []uint32{12, 13}) {
+		t.Fatalf("contraction Encode(\"don't\") = %v, want [12 13]", got)
+	}
+	// Repeated spaces: "a  b" splits into "a" (6) + " " (8) + " b" (15).
+	if got := realTok.Encode("a  b"); !reflect.DeepEqual(got, []uint32{6, 8, 15}) {
+		t.Fatalf("double space Encode(\"a  b\") = %v, want [6 8 15]", got)
+	}
+	if got := realTok.Decode([]uint32{6, 8, 15}); got != "a  b" {
+		t.Fatalf("double space Decode = %q, want %q", got, "a  b")
+	}
+	// Single-occurrence merge priority: (ab,a)=0 beats (a,b)=1 so "abab" -> ["aba", "b"] = [17, 7].
+	if got := realTok.Encode("abab"); !reflect.DeepEqual(got, []uint32{17, 7}) {
+		t.Fatalf("BPE merge priority Encode(\"abab\") = %v, want [17 7]", got)
+	}
+	// Multibyte UTF-8: "café" -> "caf"(18) + 0xC3(Ã=19) + 0xA9(©=20) -> round-trips cleanly.
+	cafeIDs := realTok.Encode("café")
+	if !reflect.DeepEqual(cafeIDs, []uint32{18, 19, 20}) {
+		t.Fatalf("multibyte Encode(\"café\") = %v, want [18 19 20]", cafeIDs)
+	}
+	if got := realTok.Decode(cafeIDs); got != "café" {
+		t.Fatalf("multibyte Decode = %q, want %q", got, "café")
+	}
+	// Unknown symbol containing byte-level 'Ġ' when 'Ġ' is removed from vocab must map back to <0x20> (not UTF-8 bytes of U+0120).
+	hf := realTok.(*hfBPETokenizer)
+	delete(hf.vocab, "Ġ")
+	if got := realTok.Encode("a  b"); !reflect.DeepEqual(got, []uint32{6, 21, 15}) {
+		t.Fatalf("byte-level <0x20> fallback = %v, want [6 21 15]", got)
+	}
+
+	// 4) Metaspace + Normalizer (Replace + Lowercase).
+	metaPath := filepath.Join(dir, "metaspace.json")
+	metaJSON := `{
+  "normalizer": {
+    "type": "Sequence",
+    "normalizers": [
+      {"type": "Replace", "pattern": {"String": "\t"}, "content": " "},
+      {"type": "Lowercase"}
+    ]
+  },
+  "pre_tokenizer": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"},
+  "decoder": {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always"},
+  "model": {
+    "type": "BPE",
+    "vocab": {"▁": 0, "h": 1, "i": 2, "▁hi": 3, "▁go": 4, "g": 5, "o": 6},
+    "merges": ["▁ h", "▁h i", "▁ g", "▁g o"]
+  }
+}`
+	if err := os.WriteFile(metaPath, []byte(metaJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	metaTok, err := Open(metaPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", metaPath, err)
+	}
+	metaIDs := metaTok.Encode("HI\tGo")
+	if !reflect.DeepEqual(metaIDs, []uint32{3, 4}) {
+		t.Fatalf("Metaspace Encode = %v, want [3 4]", metaIDs)
+	}
+	if got := metaTok.Decode(metaIDs); got != "hi go" {
+		t.Fatalf("Metaspace Decode = %q, want %q", got, "hi go")
+	}
+
+	// 5) Error cases: missing file and unsupported model type.
 	if _, err := Open(filepath.Join(dir, "missing.json")); err == nil {
 		t.Fatal("expected error for missing tokenizer file")
 	}

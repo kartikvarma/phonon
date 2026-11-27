@@ -97,12 +97,12 @@ func TestPackBudgetsAndDropOrder(t *testing.T) {
 	// Medium budget: all 3 tiers populated and strictly within budget.
 	med := packer.Pack(context.Background(), snap, nil, "VerifyToken", PackOpts{
 		Root:   root,
-		Budget: 95,
+		Budget: 130,
 	})
 	if !med.Partial {
 		t.Fatalf("expected Partial=true without vectors")
 	}
-	if med.Tokenizer != "o200k_base" || med.Budget != 95 {
+	if med.Tokenizer != "o200k_base" || med.Budget != 130 {
 		t.Fatalf("meta = %+v", med)
 	}
 	if med.Tier1 == 0 || med.Focal[0].Name != "VerifyToken" {
@@ -120,7 +120,7 @@ func TestPackBudgetsAndDropOrder(t *testing.T) {
 	assertExactTokens(t, tok, med)
 
 	// Tight budget: Tier 3 then Tier 2 drop before Tier 1 is truncated.
-	for _, b := range []int{40, 20, 8} {
+	for _, b := range []int{60, 40, 25} {
 		res := packer.Pack(context.Background(), snap, nil, "VerifyToken", PackOpts{
 			Root:   root,
 			Budget: b,
@@ -133,6 +133,15 @@ func TestPackBudgetsAndDropOrder(t *testing.T) {
 		}
 		assertExactTokens(t, tok, res)
 	}
+	// Tiny budget below even a single row's metadata stays <= budget.
+	tiny := packer.Pack(context.Background(), snap, nil, "VerifyToken", PackOpts{
+		Root:   root,
+		Budget: 8,
+	})
+	if tiny.TokensUsed > 8 {
+		t.Fatalf("tiny budget 8 exceeded: TokensUsed=%d", tiny.TokensUsed)
+	}
+	assertExactTokens(t, tok, tiny)
 }
 
 func TestPackPruneAndVectorPartial(t *testing.T) {
@@ -185,7 +194,11 @@ func assertExactTokens(t *testing.T, tok Tokenizer, res PackResult) {
 		if f.Tokens != c {
 			t.Fatalf("focal %s Tokens=%d != tok.Count=%d", f.Name, f.Tokens, c)
 		}
-		sum += f.Tokens
+		rc := tok.Count(formatFocalTOONRow(f.Path, f.StartLine, f.Kind, f.Name, f.Tokens, f.Code))
+		if rc < 1 {
+			rc = 1
+		}
+		sum += rc
 	}
 	for _, n := range res.Neighbors {
 		c := tok.Count(n.Sig)
@@ -195,19 +208,20 @@ func assertExactTokens(t *testing.T, tok Tokenizer, res PackResult) {
 		if n.Tokens != c {
 			t.Fatalf("neighbor %s Tokens=%d != tok.Count=%d", n.Name, n.Tokens, c)
 		}
-		sum += n.Tokens
+		rc := tok.Count(formatNeighborTOONRow(n.Path, n.StartLine, n.Kind, n.Sig))
+		if rc < 1 {
+			rc = 1
+		}
+		sum += rc
 	}
 	for _, p := range res.Peripheral {
-		c := tok.Count(p.Path + ":" + strings.Join(p.Symbols, ";"))
-		if c < 1 {
-			c = 1
+		rc := tok.Count(formatPeripheralTOONRow(p.Path, p.Symbols))
+		if rc < 1 {
+			rc = 1
 		}
-		if p.Tokens != c {
-			t.Fatalf("peripheral %s Tokens=%d != tok.Count=%d", p.Path, p.Tokens, c)
-		}
-		sum += p.Tokens
+		sum += rc
 	}
 	if sum != res.TokensUsed {
-		t.Fatalf("sum %d != TokensUsed %d", sum, res.TokensUsed)
+		t.Fatalf("emitted row sum %d != TokensUsed %d", sum, res.TokensUsed)
 	}
 }

@@ -1072,6 +1072,9 @@ func (d *Daemon) symbolMap(ctx context.Context, req query.Request) query.Respons
 	if req.Budget < 0 {
 		return d.fail("invalid_query", "limit must be at least 1")
 	}
+	if err := validateTokenizerSpec(req.Tokenizer); err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
 	tok, err := tokens.Open(req.Tokenizer)
 	if err != nil {
 		return d.fail("invalid_query", err.Error())
@@ -1094,6 +1097,9 @@ func (d *Daemon) pack(ctx context.Context, req query.Request) query.Response {
 	}
 	if req.Focal < 0 || req.Focal > 100 {
 		return d.fail("invalid_query", "focal must be between 0 and 100")
+	}
+	if err := validateTokenizerSpec(req.Tokenizer); err != nil {
+		return d.fail("invalid_query", err.Error())
 	}
 	tok, err := tokens.Open(req.Tokenizer)
 	if err != nil {
@@ -1177,6 +1183,9 @@ func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Resp
 	if req.DType != "" && req.DType != "fp16" && req.DType != "int8" {
 		return d.fail("invalid_query", "unsupported dtype: "+req.DType)
 	}
+	if err := validateTokenizerSpec(req.Tokenizer); err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
 	tok, err := tokens.Open(req.Tokenizer)
 	if err != nil {
 		return d.fail("invalid_query", err.Error())
@@ -1229,6 +1238,21 @@ func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Resp
 		Spans:      spans,
 	}
 	return resp
+}
+
+func validateTokenizerSpec(spec string) error {
+	switch spec {
+	case "", "o200k_base", "cl100k_base":
+		return nil
+	default:
+		if !filepath.IsAbs(spec) {
+			return fmt.Errorf("tokenizer path must be absolute")
+		}
+		if hasDotDot(spec) {
+			return fmt.Errorf("tokenizer path cannot contain ..")
+		}
+		return nil
+	}
 }
 
 func (d *Daemon) waitSymbols(ctx context.Context) error {

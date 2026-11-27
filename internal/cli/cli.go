@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -349,7 +350,12 @@ func runMap(args []string, stdout io.Writer) int {
 	if err != nil {
 		return rootMissing(stdout)
 	}
-	resp, err := query.Call(root, query.Request{Op: "map", Query: strings.Join(fs.Args(), " "), Budget: *tokens, Tokenizer: *tokenizer})
+	tokSpec, err := resolveTokenizerSpec(*tokenizer)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 1
+	}
+	resp, err := query.Call(root, query.Request{Op: "map", Query: strings.Join(fs.Args(), " "), Budget: *tokens, Tokenizer: tokSpec})
 	if err != nil {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
 		return 1
@@ -397,11 +403,16 @@ func runPack(args []string, stdout io.Writer) int {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: "focal must be between 0 and 100"}}))
 		return 1
 	}
+	tokSpec, err := resolveTokenizerSpec(*tokenizer)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 1
+	}
 	resp, err := query.Call(root, query.Request{
 		Op:        "pack",
 		Query:     strings.Join(fs.Args(), " "),
 		Budget:    *tokens,
-		Tokenizer: *tokenizer,
+		Tokenizer: tokSpec,
 		Prune:     *prune,
 		Focal:     *focal,
 		Partial:   *partial,
@@ -449,13 +460,18 @@ func runTokens(args []string, stdout io.Writer) int {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: "tokens must be non-negative"}}))
 		return 1
 	}
+	tokSpec, err := resolveTokenizerSpec(*tokenizer)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 1
+	}
 	resp, err := query.Call(root, query.Request{
 		Op:        "tokens",
 		Query:     strings.Join(fs.Args(), " "),
 		Format:    *format,
 		DType:     *dtype,
 		Budget:    *tokens,
-		Tokenizer: *tokenizer,
+		Tokenizer: tokSpec,
 		Prune:     *prune,
 		Partial:   *partial,
 	})
@@ -530,6 +546,15 @@ func resolveRoot(flagRoot string) (string, error) {
 func rootMissing(stdout io.Writer) int {
 	fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "root_missing", Message: "root is not a directory"}}))
 	return 1
+}
+
+func resolveTokenizerSpec(spec string) (string, error) {
+	switch spec {
+	case "", "o200k_base", "cl100k_base":
+		return spec, nil
+	default:
+		return filepath.Abs(spec)
+	}
 }
 
 func reorderFlags(args []string, valued ...string) []string {

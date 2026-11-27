@@ -899,42 +899,60 @@ func MapSymbolsWith(view *store.Snapshot, query string, budget int, count func(s
 }
 
 func pageRank(personal map[uint32]float64, weight map[[2]uint32]float64) map[uint32]float64 {
+	nodes := make([]uint32, 0, len(personal))
+	for id := range personal {
+		nodes = append(nodes, id)
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i] < nodes[j] })
+
 	sum := 0.0
-	for _, w := range personal {
-		sum += w
+	for _, id := range nodes {
+		sum += personal[id]
 	}
 	if sum == 0 {
 		return map[uint32]float64{}
 	}
-	p := map[uint32]float64{}
-	for id, w := range personal {
-		p[id] = w / sum
+	p := make(map[uint32]float64, len(nodes))
+	for _, id := range nodes {
+		p[id] = personal[id] / sum
 	}
+
+	edges := make([][2]uint32, 0, len(weight))
+	for key := range weight {
+		edges = append(edges, key)
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i][0] != edges[j][0] {
+			return edges[i][0] < edges[j][0]
+		}
+		return edges[i][1] < edges[j][1]
+	})
+
 	out := map[uint32]float64{}
-	for key, w := range weight {
-		out[key[0]] += w
+	for _, key := range edges {
+		out[key[0]] += weight[key]
 	}
-	rank := map[uint32]float64{}
-	for id, w := range p {
-		rank[id] = w
+	rank := make(map[uint32]float64, len(nodes))
+	for _, id := range nodes {
+		rank[id] = p[id]
 	}
 	const damp = 0.85
 	for step := 0; step < 20; step++ {
-		next := map[uint32]float64{}
+		next := make(map[uint32]float64, len(nodes))
 		dangling := 0.0
-		for id, r := range rank {
+		for _, id := range nodes {
 			next[id] = (1 - damp) * p[id]
 			if out[id] == 0 {
-				dangling += r
+				dangling += rank[id]
 			}
 		}
-		for key, w := range weight {
+		for _, key := range edges {
 			if out[key[0]] == 0 {
 				continue
 			}
-			next[key[1]] += damp * rank[key[0]] * w / out[key[0]]
+			next[key[1]] += damp * rank[key[0]] * weight[key] / out[key[0]]
 		}
-		for id := range next {
+		for _, id := range nodes {
 			next[id] += damp * dangling * p[id]
 		}
 		rank = next

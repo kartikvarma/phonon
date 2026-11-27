@@ -2,11 +2,8 @@ package tokens
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"sort"
-	"strings"
 
 	"phonon/internal/store"
 )
@@ -56,12 +53,13 @@ type exportChunk struct {
 	path      string
 	startLine int
 	endLine   int
-	text      string
+	ids       []uint32
 	chunkHash string
 }
 
-// Export selects chunks via Packer, sorts deterministically by (tier, chunkHash)
-// for KV-cache prefix stability, and encodes them into uint32 BPE IDs.
+// Export selects chunks via Packer, enforces budget in rank order across tiers,
+// sorts surviving chunks deterministically by (tier, chunkHash) for KV-cache
+// prefix stability, and encodes them into uint32 BPE IDs.
 func (e *TokenExporter) Export(ctx context.Context, view *store.Snapshot, vectors []VectorHit, queryStr string, opts ExportOpts) (TokensResult, error) {
 	format := opts.Format
 	if format == "" {
@@ -93,52 +91,96 @@ func (e *TokenExporter) Export(ctx context.Context, view *store.Snapshot, vector
 
 	packer := &Packer{Tokenizer: tok}
 	packRes := packer.Pack(ctx, view, vectors, queryStr, PackOpts{
-		Root:      opts.Root,
-		Budget:    budget,
-		FocalPct:  opts.FocalPct,
-		Prune:     opts.Prune,
-		Tokenizer: tok,
+		Root:           opts.Root,
+		Budget:         budget,
+		FocalPct:       opts.FocalPct,
+		Prune:          opts.Prune,
+		Tokenizer:      tok,
+		FrameForExport: true,
 	})
 
-	chunks := make([]exportChunk, 0, len(packRes.Focal)+len(packRes.Neighbors)+len(packRes.Peripheral))
+	var tier1, tier2, tier3 []exportChunk
+	total := 0
 	for _, item := range packRes.Focal {
-		text := fmt.Sprintf("// %s:%d-%d\n%s\n", item.Path, item.StartLine, item.EndLine, item.Code)
-		chunks = append(chunks, exportChunk{
+		text := formatFocalChunk(item.Path, item.StartLine, item.EndLine, item.Code)
+		cids := tok.Encode(text)
+		if len(cids) == 0 {
+			continue
+		}
+		tier1 = append(tier1, exportChunk{
 			tier:      1,
 			symbolID:  item.SymbolID,
 			path:      item.Path,
 			startLine: item.StartLine,
 			endLine:   item.EndLine,
-			text:      text,
-			chunkHash: exportDigest(1, item.Path, text),
+			ids:       cids,
+			chunkHash: item.ChunkHash,
 		})
+		total += len(cids)
 	}
 	for _, item := range packRes.Neighbors {
-		text := fmt.Sprintf("// %s:%d\n%s\n", item.Path, item.StartLine, item.Sig)
-		chunks = append(chunks, exportChunk{
+		text := formatNeighborChunk(item.Path, item.StartLine, item.Sig)
+		cids := tok.Encode(text)
+		if len(cids) == 0 {
+			continue
+		}
+		tier2 = append(tier2, exportChunk{
 			tier:      2,
 			symbolID:  item.SymbolID,
 			path:      item.Path,
 			startLine: item.StartLine,
 			endLine:   item.EndLine,
-			text:      text,
-			chunkHash: exportDigest(2, item.Path, text),
+			ids:       cids,
+			chunkHash: item.ChunkHash,
 		})
+		total += len(cids)
 	}
 	for _, item := range packRes.Peripheral {
-		text := fmt.Sprintf("// %s: %s\n", item.Path, strings.Join(item.Symbols, "; "))
-		chunks = append(chunks, exportChunk{
+		text := formatPeripheralChunk(item.Path, item.Symbols)
+		cids := tok.Encode(text)
+		if len(cids) == 0 {
+			continue
+		}
+		tier3 = append(tier3, exportChunk{
 			tier:      3,
-			symbolID:  uint64(item.FileID) << 32,
+			symbolID:  0,
 			path:      item.Path,
 			startLine: 1,
 			endLine:   1,
-			text:      text,
-			chunkHash: exportDigest(3, item.Path, text),
+			ids:       cids,
+			chunkHash: item.ChunkHash,
 		})
+		total += len(cids)
 	}
 
-	// Sort strictly by (tier, chunkHash, path, startLine, symbolID) for KV-cache stability.
+	for total > budget && len(tier3) > 0 {
+		last := tier3[len(tier3)-1]
+		tier3 = tier3[:len(tier3)-1]
+		total -= len(last.ids)
+	}
+	for total > budget && len(tier2) > 0 {
+		last := tier2[len(tier2)-1]
+		tier2 = tier2[:len(tier2)-1]
+		total -= len(last.ids)
+	}
+	for total > budget && len(tier1) > 1 {
+		last := tier1[len(tier1)-1]
+		tier1 = tier1[:len(tier1)-1]
+		total -= len(last.ids)
+	}
+	if total > budget && len(tier1) == 1 {
+		if budget < len(tier1[0].ids) {
+			tier1[0].ids = tier1[0].ids[:budget]
+		}
+		total = len(tier1[0].ids)
+	}
+
+	chunks := make([]exportChunk, 0, len(tier1)+len(tier2)+len(tier3))
+	chunks = append(chunks, tier1...)
+	chunks = append(chunks, tier2...)
+	chunks = append(chunks, tier3...)
+
+	// Sort surviving chunks strictly by (tier, chunkHash, path, startLine, symbolID) for KV-cache stability.
 	sort.Slice(chunks, func(i, j int) bool {
 		if chunks[i].tier != chunks[j].tier {
 			return chunks[i].tier < chunks[j].tier
@@ -155,20 +197,14 @@ func (e *TokenExporter) Export(ctx context.Context, view *store.Snapshot, vector
 		return chunks[i].symbolID < chunks[j].symbolID
 	})
 
-	ids := []uint32{}
-	spans := []TokenSpan{}
+	ids := make([]uint32, 0, total)
+	spans := make([]TokenSpan, 0, len(chunks))
 	for _, ch := range chunks {
-		chunkIDs := tok.Encode(ch.text)
-		if len(chunkIDs) == 0 {
-			continue
-		}
-		if len(ids) == 0 && len(chunkIDs) > budget {
-			chunkIDs = chunkIDs[:budget]
-		} else if len(ids)+len(chunkIDs) > budget {
+		if len(ch.ids) == 0 {
 			continue
 		}
 		startTok := len(ids)
-		ids = append(ids, chunkIDs...)
+		ids = append(ids, ch.ids...)
 		spans = append(spans, TokenSpan{
 			Tier:       ch.tier,
 			SymbolID:   ch.symbolID,
@@ -190,9 +226,4 @@ func (e *TokenExporter) Export(ctx context.Context, view *store.Snapshot, vector
 		IDs:        ids,
 		Spans:      spans,
 	}, nil
-}
-
-func exportDigest(tier int, path, text string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", tier, path, text)))
-	return hex.EncodeToString(sum[:])
 }
