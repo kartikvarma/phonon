@@ -105,7 +105,7 @@ slices:
     status: done
     interfaces: [CLI, Daemon, Store, GrammarCache, MCPServer, AgentSkill, AgentMCP]
   - id: tokens-bpe
-    status: review
+    status: done
     interfaces: [Tokenizer, Packer, TokenExporter, QueryPack, QueryTokens]
     tasks:
       - id: t18
