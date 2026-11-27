@@ -1,4 +1,4 @@
-// Package cli is the context-engine command line.
+// Package cli is the phonon command line.
 package cli
 
 import (
@@ -13,9 +13,9 @@ import (
 	"strings"
 	"syscall"
 
-	"context-engine/internal/daemon"
-	"context-engine/internal/mcp"
-	"context-engine/internal/query"
+	"phonon/internal/daemon"
+	"phonon/internal/mcp"
+	"phonon/internal/query"
 )
 
 // Run executes one invocation. args does not include the program name.
@@ -377,7 +377,7 @@ func exitCode(resp query.Response) int {
 }
 
 func parseRoot(args []string, stdout io.Writer) (string, []string, int) {
-	fs := flag.NewFlagSet("ace", flag.ContinueOnError)
+	fs := flag.NewFlagSet("phonon", flag.ContinueOnError)
 	var discard bytes.Buffer
 	fs.SetOutput(&discard)
 	rootFlag := fs.String("root", "", "worktree root")
@@ -482,31 +482,31 @@ func splitFields(raw string) []string {
 	return out
 }
 
-const helpText = `ace [--root PATH]
-ace find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
-ace search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
-ace define NAME [--root PATH] [--fields LIST] [--json]
-ace callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
-ace map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
-ace status [--root PATH] [--json]
-ace mcp --root PATH
-ace daemon --root PATH
+const helpText = `phonon [--root PATH]
+phonon find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
+phonon search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
+phonon define NAME [--root PATH] [--fields LIST] [--json]
+phonon callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
+phonon map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
+phonon status [--root PATH] [--json]
+phonon mcp --root PATH
+phonon daemon --root PATH
 `
 
-const defineHelp = `ace define NAME [--root PATH] [--partial] [--fields LIST] [--json]
+const defineHelp = `phonon define NAME [--root PATH] [--partial] [--fields LIST] [--json]
 `
 
-const callersHelp = `ace callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
+const callersHelp = `phonon callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
 `
 
-const mapHelp = `ace map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
+const mapHelp = `phonon map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
 `
 
-const findHelp = `ace find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
+const findHelp = `phonon find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
 `
 
-const searchHelp = `ace search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
+const searchHelp = `phonon search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
 `
 
-const mcpHelp = `ace mcp --root PATH
+const mcpHelp = `phonon mcp --root PATH
 `

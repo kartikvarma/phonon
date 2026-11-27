@@ -20,9 +20,9 @@ flowchart LR
   Daemon --> Query
 ```
 
-The socket path is `<root>/.context-engine/daemon.sock`, mode `0600`. A pid file (`daemon.pid`) and debug log (`daemon.log`) sit next to it. The daemon binds that path only. It does not listen on TCP.
+The socket path is `<root>/.phonon/daemon.sock`, mode `0600`. A pid file (`daemon.pid`) and debug log (`daemon.log`) sit next to it. The daemon binds that path only. It does not listen on TCP.
 
-`ace <cmd> --root PATH` connects to the socket. When the socket is absent, the CLI spawns `ace daemon --root PATH` in its own session and waits up to 2 seconds for the socket. `find` then waits until the file list is published. `search` waits until the phase is `symbols` or `ready`, unless `--partial` is set. `define`, `callers`, and `map` wait until the phase is `symbols` or `ready`, then return immediately. Until the phase is `ready` those three set `partial` true. The wait cap is 30 seconds. Past that the API returns `not_ready`.
+`phonon <cmd> --root PATH` connects to the socket. When the socket is absent, the CLI spawns `phonon daemon --root PATH` in its own session and waits up to 2 seconds for the socket. `find` then waits until the file list is published. `search` waits until the phase is `symbols` or `ready`, unless `--partial` is set. `define`, `callers`, and `map` wait until the phase is `symbols` or `ready`, then return immediately. Until the phase is `ready` those three set `partial` true. The wait cap is 30 seconds. Past that the API returns `not_ready`.
 
 ## Operations
 
@@ -59,7 +59,7 @@ Success:
 {"ok":true,"partial":false,"scanned":false,"truncated":false,"hits":[],"symbols":[],"edges":[],"ambiguous":[],"text":"","status":{"phase":"ready","message":"Index ready.","filesListed":0,"filesIndexed":0,"filesSymbolled":0,"grammar":"","walkMs":1,"trigramMs":2,"symbolMs":3,"saveMs":1,"indexBytes":4096}}
 ```
 
-`status.message` is the line defined in the [indexer](01-indexer.md). `status` also exposes optional telemetry fields (`loadMs`, `walkMs`, `trigramMs`, `symbolMs`, `saveMs`, `indexBytes`, `errors`) omitted when zero in JSON output (`ace status --json`). `partial` on the response is true when the operation's data is incomplete: search while trigrams are still being written, or define, callers, and map while the symbol pass is still running. A search issued at phase `symbols` has `partial: false` even though symbols are unfinished.
+`status.message` is the line defined in the [indexer](01-indexer.md). `status` also exposes optional telemetry fields (`loadMs`, `walkMs`, `trigramMs`, `symbolMs`, `saveMs`, `indexBytes`, `errors`) omitted when zero in JSON output (`phonon status --json`). `partial` on the response is true when the operation's data is incomplete: search while trigrams are still being written, or define, callers, and map while the symbol pass is still running. A search issued at phase `symbols` has `partial: false` even though symbols are unfinished.
 
 Failure:
 
@@ -81,18 +81,18 @@ Failure:
 
 The CLI stdout and the MCP tool-result text follow [AXI](https://axi.md/). Both render the socket object as [TOON](https://toonformat.dev/). MCP's JSON-RPC envelope stays JSON, because that is the MCP protocol. The text inside the tool result is the same TOON the CLI prints. `--json` prints the socket success or failure object with no length frame, for scripts.
 
-Running `ace` with no subcommand prints live status, not help. It spawns the daemon when the socket is absent, the same way a query does.
+Running `phonon` with no subcommand prints live status, not help. It spawns the daemon when the socket is absent, the same way a query does.
 
 ```text
-bin: ~/bin/ace
+bin: ~/bin/phonon
 description: Index one worktree and answer path, content, and symbol queries.
 phase: symbols
 message: Search ready. Symbols 120/5000.
 partial: true
 help[3]:
-  Run `ace find <query>`
-  Run `ace search <query>`
-  Run `ace --help`
+  Run `phonon find <query>`
+  Run `phonon search <query>`
+  Run `phonon --help`
 ```
 
 Every successful query starts with `phase`, `message`, and `partial`. `message` is the indexer line. While `message` is not `Index ready.`, the model tells the user that sentence before using the hits. A list names its length, including zero:
@@ -107,7 +107,7 @@ hits[2]{path,line,def,mid}:
   src/auth.go,40,true,hmac.Equal
   src/sign.go,12,false,hmac.Equal
 help[1]:
-  Run `ace define hmac.Equal`
+  Run `phonon define hmac.Equal`
 ```
 
 ```text
@@ -117,7 +117,7 @@ partial: false
 count: 0
 hits[0]:
 help[1]:
-  Run `ace search <query> --glob <pattern>`
+  Run `phonon search <query> --glob <pattern>`
 ```
 
 Default columns stay at four or fewer. Further fields wait for `--fields`, or for `--full`, which also returns an unabridged match line. A snippet cut by the rune budget ends with ` (truncated, N runes, use --full)`.
@@ -143,7 +143,7 @@ ambiguous[2]{path,line,kind,name}:
   src/a.go,10,func,Equal
   src/b.go,4,method,Equal
 help[1]:
-  Run `ace callers Equal --path <path> --line <line>`
+  Run `phonon callers Equal --path <path> --line <line>`
 ```
 
 Errors are TOON on stdout. The command never prompts.
@@ -165,22 +165,22 @@ message: unterminated pattern
 ## CLI
 
 ```text
-ace [--root PATH]
-ace daemon --root PATH
-ace find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
-ace search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
-ace define NAME [--root PATH] [--partial] [--fields LIST] [--json]
-ace callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
-ace map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
-ace status [--root PATH] [--json]
-ace mcp --root PATH
+phonon [--root PATH]
+phonon daemon --root PATH
+phonon find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
+phonon search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
+phonon define NAME [--root PATH] [--partial] [--fields LIST] [--json]
+phonon callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
+phonon map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
+phonon status [--root PATH] [--json]
+phonon mcp --root PATH
 ```
 
 `--root` defaults to the current directory.
 
 ## MCP
 
-`ace mcp --root PATH` speaks MCP on stdio and forwards each tool call to the socket. Required methods are `initialize`, `tools/list`, and `tools/call`. The server also advertises the logging capability and sends `notifications/message`. Other MCP methods return a method-not-found error.
+`phonon mcp --root PATH` speaks MCP on stdio and forwards each tool call to the socket. Required methods are `initialize`, `tools/list`, and `tools/call`. The server also advertises the logging capability and sends `notifications/message`. Other MCP methods return a method-not-found error.
 
 Tools: `find`, `search_text`, `define`, `callers`, `map`, `status`. Arguments match the socket fields, plus `full` and `fields`. `search_text` is the `search` operation. `callers` takes `direction` of `in` or `out`. The tool result is a text content block containing the TOON above. A socket failure is a tool error whose text is the error TOON, with the same `error` code.
 

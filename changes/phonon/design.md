@@ -1,4 +1,4 @@
-# Context engine
+# Phonon
 
 The approved design is [docs/design.md](../../docs/design.md) and the component specs under [docs/design/](../../docs/design/).
 

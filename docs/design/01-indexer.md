@@ -68,7 +68,7 @@ A listed file is a regular file under the root. The path stored is slash-separat
 The walk skips:
 
 - Symlinks, including a symlink to a directory. They are not followed and not listed.
-- Directories named `.git`, `.hg`, `.svn`, or `.context-engine`, even when no ignore file mentions them.
+- Directories named `.git`, `.hg`, `.svn`, or `.phonon`, even when no ignore file mentions them.
 - Any directory an ignore rule excludes. The walker does not descend, so a nested ignore file cannot re-include anything inside it.
 - Unreadable directories. Each increments `errors` and the walk continues.
 
@@ -88,7 +88,7 @@ Matching follows these rules:
 - A blank line and a line whose first non-space character is `#` are comments.
 - `*` matches within one path segment. `**` matches across segments.
 
-Fixtures cover a nested ignore, a negation of a file, a negation that fails to resurrect an excluded directory, a symlink that must not be listed, and `.context-engine` itself.
+Fixtures cover a nested ignore, a negation of a file, a negation that fails to resurrect an excluded directory, a symlink that must not be listed, and `.phonon` itself.
 
 ## Hashes
 
@@ -96,7 +96,7 @@ The content hash is SHA-256 of the raw file bytes, from `crypto/sha256`. Size is
 
 ## Grammar cache
 
-Parsers are stored under `os.UserCacheDir()/context-engine/grammars/<pack-version>/`, not under the worktree. The pack version is a constant in this module and changes only when the dependency is bumped. Every daemon on the machine shares that directory. A cache hit opens the local binary. A miss downloads that one language from the pinned tree-sitter-language-pack release. The text index never waits on the download. See [symbol graph](05-symbols.md).
+Parsers are stored under `os.UserCacheDir()/phonon/grammars/<pack-version>/`, not under the worktree. The pack version is a constant in this module and changes only when the dependency is bumped. Every daemon on the machine shares that directory. A cache hit opens the local binary. A miss downloads that one language from the pinned tree-sitter-language-pack release. The text index never waits on the download. See [symbol graph](05-symbols.md).
 
 ## Full build
 
@@ -137,7 +137,7 @@ sequenceDiagram
 
 If a snapshot loaded and the stored hash still matches, that file is not read again. Its trigrams and symbols are kept. A hash miss, a new path, or a path missing from the snapshot is indexed. Paths present in the snapshot and absent on disk are deleted from the store before the trigram swap.
 
-A trigram error on one file increments `errors`, logs an `ERROR` line to `<root>/.context-engine/daemon.log`, drops that file's postings and symbols, and leaves the file in the list. The daemon stays up. A symbol error does the same for symbols only. The trigrams already written for that file stay. `<root>/.context-engine/daemon.log` also records per-phase timings and snapshot payload byte sizes (`files.gob`) alongside record counts.
+A trigram error on one file increments `errors`, logs an `ERROR` line to `<root>/.phonon/daemon.log`, drops that file's postings and symbols, and leaves the file in the list. The daemon stays up. A symbol error does the same for symbols only. The trigrams already written for that file stay. `<root>/.phonon/daemon.log` also records per-phase timings and snapshot payload byte sizes (`files.gob`) alongside record counts.
 
 The symbol pass does not start until every parseable file has been through the trigram pass. Languages whose parser is already cached are extracted immediately. A language still downloading waits. Other languages do not wait for it. When the download fails, that language uses the regex outline from [symbol graph](05-symbols.md) and the status message says the grammar is unavailable.
 

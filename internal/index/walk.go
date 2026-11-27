@@ -14,7 +14,7 @@ import (
 	"strings"
 	"syscall"
 
-	"context-engine/internal/ignore"
+	"phonon/internal/ignore"
 )
 
 const (
@@ -33,7 +33,7 @@ type File struct {
 
 // Walk lists regular files under root. Paths are slash-separated and relative
 // to root. Symlinks are not followed. Directories named .git, .hg, .svn, and
-// .context-engine are skipped. errors counts directories and files that could
+// .phonon are skipped. errors counts directories and files that could
 // not be read. The walk does not invoke git.
 func Walk(root string) ([]File, int, error) {
 	files, _, errors, err := scan(root, nil, false)
@@ -129,7 +129,7 @@ func scan(root string, reuse func(rel string, size int64) ([]byte, bool), metaOn
 		}
 		if d.IsDir() {
 			switch d.Name() {
-			case ".git", ".hg", ".svn", ".context-engine":
+			case ".git", ".hg", ".svn", ".phonon":
 				return fs.SkipDir
 			}
 			parent := path.Dir(rel)
@@ -210,7 +210,7 @@ func Lookup(root, rel string) (File, bool, error) {
 		return File{}, false, nil
 	}
 	for _, part := range strings.Split(rel, "/") {
-		if part == ".git" || part == ".hg" || part == ".svn" || part == ".context-engine" {
+		if part == ".git" || part == ".hg" || part == ".svn" || part == ".phonon" {
 			return File{}, false, nil
 		}
 	}

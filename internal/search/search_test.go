@@ -9,8 +9,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"context-engine/internal/store"
-	"context-engine/internal/symbols"
+	"phonon/internal/store"
+	"phonon/internal/symbols"
 )
 
 func TestTrigramsAreFoldedOverlappingWindows(t *testing.T) {

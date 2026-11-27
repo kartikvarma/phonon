@@ -194,14 +194,14 @@ func ensure(root string) error {
 }
 
 func socketPath(root string) string {
-	return filepath.Join(root, ".context-engine", "daemon.sock")
+	return filepath.Join(root, ".phonon", "daemon.sock")
 }
 
 // removeStalePid drops a leftover pid file so a dead daemon can be replaced.
 // A symlinked state directory is left untouched: Remove would follow it and
 // delete daemon.pid in whatever directory the link names.
 func removeStalePid(root string) {
-	dir := filepath.Join(root, ".context-engine")
+	dir := filepath.Join(root, ".phonon")
 	info, err := os.Lstat(dir)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return
@@ -237,7 +237,7 @@ func FormatFind(resp Response, fields []string) string {
 	fmt.Fprintf(&b, "count: %d\n", len(resp.Hits))
 	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
 	b.WriteString(table("hits", cols, rows))
-	b.WriteString(list("help", []string{"Run `ace search <query>`"}))
+	b.WriteString(list("help", []string{"Run `phonon search <query>`"}))
 	return b.String()
 }
 
@@ -289,7 +289,7 @@ func FormatSearch(resp Response, full bool, fields []string) string {
 	fmt.Fprintf(&b, "scanned: %t\n", resp.Scanned)
 	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
 	b.WriteString(table("hits", cols, rows))
-	b.WriteString(list("help", []string{"Run `ace search <query> --glob <pattern>`"}))
+	b.WriteString(list("help", []string{"Run `phonon search <query> --glob <pattern>`"}))
 	return b.String()
 }
 
@@ -319,12 +319,12 @@ func FormatDefine(resp Response, name string, fields []string) string {
 	if len(resp.Ambiguous) > 0 {
 		b.WriteString("count: 0\n")
 		b.WriteString(table("ambiguous", []string{"path", "line", "kind", "name"}, refRows(resp.Ambiguous, "path", "line", "kind", "name")))
-		b.WriteString(list("help", []string{"Run `ace callers " + name + " --path <path> --line <line>`"}))
+		b.WriteString(list("help", []string{"Run `phonon callers " + name + " --path <path> --line <line>`"}))
 		return b.String()
 	}
 	fmt.Fprintf(&b, "count: %d\n", len(resp.Symbols))
 	b.WriteString(table("symbols", cols, rowsOf(resp.Symbols)))
-	b.WriteString(list("help", []string{"Run `ace callers " + name + "`"}))
+	b.WriteString(list("help", []string{"Run `phonon callers " + name + "`"}))
 	return b.String()
 }
 
@@ -366,12 +366,12 @@ func FormatCallers(resp Response, name string, fields []string) string {
 	if len(resp.Ambiguous) > 0 {
 		b.WriteString("count: 0\n")
 		b.WriteString(table("ambiguous", []string{"path", "line", "kind", "name"}, refRows(resp.Ambiguous, "path", "line", "kind", "name")))
-		b.WriteString(list("help", []string{"Run `ace callers " + name + " --path <path> --line <line>`"}))
+		b.WriteString(list("help", []string{"Run `phonon callers " + name + " --path <path> --line <line>`"}))
 		return b.String()
 	}
 	fmt.Fprintf(&b, "count: %d\n", len(resp.Edges))
 	b.WriteString(table("edges", cols, refRows(resp.Edges, cols...)))
-	b.WriteString(list("help", []string{"Run `ace define <name>`"}))
+	b.WriteString(list("help", []string{"Run `phonon define <name>`"}))
 	return b.String()
 }
 
@@ -411,9 +411,9 @@ func FormatStatus(bin string, resp Response) string {
 	}
 	b.WriteString(header(resp))
 	b.WriteString(list("help", []string{
-		"Run `ace find <query>`",
-		"Run `ace search <query>`",
-		"Run `ace --help`",
+		"Run `phonon find <query>`",
+		"Run `phonon search <query>`",
+		"Run `phonon --help`",
 	}))
 	return b.String()
 }

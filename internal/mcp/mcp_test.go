@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"context-engine/internal/daemon"
-	"context-engine/internal/query"
+	"phonon/internal/daemon"
+	"phonon/internal/query"
 )
 
 func TestToolsListAndFindMatchTheCLI(t *testing.T) {
@@ -316,7 +316,7 @@ func shortRoot(t *testing.T) string {
 
 func waitSocket(t *testing.T, root string) {
 	t.Helper()
-	sock := filepath.Join(root, ".context-engine", "daemon.sock")
+	sock := filepath.Join(root, ".phonon", "daemon.sock")
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(sock); err == nil {

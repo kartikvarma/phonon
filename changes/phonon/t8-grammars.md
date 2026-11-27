@@ -7,7 +7,7 @@
 ## Acceptance criteria
 
 - [x]  Grammars come from one pinned tree-sitter-language-pack release. Only languages whose extensions appear are downloaded.
-- [x]  Cache path is `os.UserCacheDir()/context-engine/grammars/<pack-version>/`, shared across worktrees, not inside the worktree.
+- [x]  Cache path is `os.UserCacheDir()/phonon/grammars/<pack-version>/`, shared across worktrees, not inside the worktree.
 - [x]  Download may overlap the trigram pass. Extraction waits until trigrams are done and that language's download has finished or failed.
 - [x]  Extraction uses `tags.scm` captures. A grammar with no `tags.scm` yields the file container only and is not an error.
 - [x]  A failed or offline download sets the unavailable sentence on `message` and uses the regex outline for that language. Search results already published stay valid.

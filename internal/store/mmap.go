@@ -32,7 +32,7 @@ const (
 	materializeTrigramLimit = 4096
 )
 
-var binaryMagic = [8]byte{'C', 'T', 'X', 'E', 'N', 'G', 0, 2}
+var binaryMagic = [8]byte{'P', 'H', 'O', 'N', 'O', 'N', 0, 2}
 
 // MmapBase backs a memory-mapped binary v2 snapshot file.
 type MmapBase struct {
