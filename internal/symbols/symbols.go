@@ -789,27 +789,22 @@ func Map(view *store.Snapshot, query string, budget int) []string {
 
 // MapSymbols behaves like Map and also returns the corresponding symbol records.
 func MapSymbols(view *store.Snapshot, query string, budget int) ([]string, []store.Symbol) {
-	if view == nil || strings.TrimSpace(query) == "" {
-		return nil, nil
+	return MapSymbolsWith(view, query, budget, nil)
+}
+
+// RankFiles computes Personalized PageRank over resolved calls and imports edges
+// using the supplied per-file seed weights (defaulting unlisted files to 1).
+func RankFiles(view *store.Snapshot, seeds map[uint32]float64) map[uint32]float64 {
+	if view == nil {
+		return map[uint32]float64{}
 	}
-	if budget <= 0 {
-		budget = 1024
-	}
-	if budget > 8192 {
-		budget = 8192
-	}
-	terms := map[string]bool{}
-	for _, term := range strings.Fields(query) {
-		terms[term] = true
-	}
-	personal := map[uint32]float64{}
+	personal := make(map[uint32]float64, len(view.Files))
 	for _, file := range view.Files {
-		personal[file.ID] = 1
-	}
-	for _, sym := range view.Symbols {
-		if sym.Kind != "file" && terms[sym.Name] {
-			personal[sym.FileID] = 10
+		w := 1.0
+		if sw, ok := seeds[file.ID]; ok {
+			w = sw
 		}
+		personal[file.ID] = w
 	}
 	weight := map[[2]uint32]float64{}
 	for _, edge := range view.Edges {
@@ -826,7 +821,32 @@ func MapSymbols(view *store.Snapshot, query string, budget int) ([]string, []sto
 	for key, n := range weight {
 		weight[key] = math.Sqrt(n)
 	}
-	rank := pageRank(personal, weight)
+	return pageRank(personal, weight)
+}
+
+// MapSymbolsWith behaves like MapSymbols but measures each signature's token
+// cost using count when non-nil (falling back to 4 bytes/token when nil).
+func MapSymbolsWith(view *store.Snapshot, query string, budget int, count func(string) int) ([]string, []store.Symbol) {
+	if view == nil || strings.TrimSpace(query) == "" {
+		return nil, nil
+	}
+	if budget <= 0 {
+		budget = 1024
+	}
+	if budget > 8192 {
+		budget = 8192
+	}
+	terms := map[string]bool{}
+	for _, term := range strings.Fields(query) {
+		terms[term] = true
+	}
+	seeds := map[uint32]float64{}
+	for _, sym := range view.Symbols {
+		if sym.Kind != "file" && terms[sym.Name] {
+			seeds[sym.FileID] = 10
+		}
+	}
+	rank := RankFiles(view, seeds)
 	pathOf := filePaths(view)
 	ids := make([]uint32, 0, len(view.Files))
 	for _, file := range view.Files {
@@ -858,7 +878,12 @@ func MapSymbols(view *store.Snapshot, query string, budget int) ([]string, []sto
 			return sigs[i].StartLine < sigs[j].StartLine
 		})
 		for _, sym := range sigs {
-			cost := (len(sym.Sig) + 3) / 4
+			var cost int
+			if count != nil {
+				cost = count(sym.Sig)
+			} else {
+				cost = (len(sym.Sig) + 3) / 4
+			}
 			if cost < 1 {
 				cost = 1
 			}
@@ -874,42 +899,60 @@ func MapSymbols(view *store.Snapshot, query string, budget int) ([]string, []sto
 }
 
 func pageRank(personal map[uint32]float64, weight map[[2]uint32]float64) map[uint32]float64 {
+	nodes := make([]uint32, 0, len(personal))
+	for id := range personal {
+		nodes = append(nodes, id)
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i] < nodes[j] })
+
 	sum := 0.0
-	for _, w := range personal {
-		sum += w
+	for _, id := range nodes {
+		sum += personal[id]
 	}
 	if sum == 0 {
 		return map[uint32]float64{}
 	}
-	p := map[uint32]float64{}
-	for id, w := range personal {
-		p[id] = w / sum
+	p := make(map[uint32]float64, len(nodes))
+	for _, id := range nodes {
+		p[id] = personal[id] / sum
 	}
+
+	edges := make([][2]uint32, 0, len(weight))
+	for key := range weight {
+		edges = append(edges, key)
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i][0] != edges[j][0] {
+			return edges[i][0] < edges[j][0]
+		}
+		return edges[i][1] < edges[j][1]
+	})
+
 	out := map[uint32]float64{}
-	for key, w := range weight {
-		out[key[0]] += w
+	for _, key := range edges {
+		out[key[0]] += weight[key]
 	}
-	rank := map[uint32]float64{}
-	for id, w := range p {
-		rank[id] = w
+	rank := make(map[uint32]float64, len(nodes))
+	for _, id := range nodes {
+		rank[id] = p[id]
 	}
 	const damp = 0.85
 	for step := 0; step < 20; step++ {
-		next := map[uint32]float64{}
+		next := make(map[uint32]float64, len(nodes))
 		dangling := 0.0
-		for id, r := range rank {
+		for _, id := range nodes {
 			next[id] = (1 - damp) * p[id]
 			if out[id] == 0 {
-				dangling += r
+				dangling += rank[id]
 			}
 		}
-		for key, w := range weight {
+		for _, key := range edges {
 			if out[key[0]] == 0 {
 				continue
 			}
-			next[key[1]] += damp * rank[key[0]] * w / out[key[0]]
+			next[key[1]] += damp * rank[key[0]] * weight[key] / out[key[0]]
 		}
-		for id := range next {
+		for _, id := range nodes {
 			next[id] += damp * dangling * p[id]
 		}
 		rank = next

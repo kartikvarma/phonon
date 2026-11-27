@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -36,6 +38,11 @@ type Request struct {
 	Depth     int    `json:"depth,omitempty"`
 	Budget    int    `json:"budget,omitempty"`
 	Direction string `json:"direction,omitempty"`
+	Tokenizer string `json:"tokenizer,omitempty"`
+	Prune     bool   `json:"prune,omitempty"`
+	Focal     int    `json:"focal,omitempty"`
+	Format    string `json:"format,omitempty"`
+	DType     string `json:"dtype,omitempty"`
 }
 
 // Ref is one symbol row for define, callers, or an ambiguous list.
@@ -87,19 +94,82 @@ type Error struct {
 	Message string `json:"message"`
 }
 
+// PackFocal is one Tier 1 symbol in a pack result.
+type PackFocal struct {
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	EndLine   int    `json:"endLine,omitempty"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+	Tokens    int    `json:"tokens"`
+	ChunkHash string `json:"chunkHash,omitempty"`
+	Code      string `json:"code"`
+}
+
+// PackNeighbor is one Tier 2 1-hop neighbor signature in a pack result.
+type PackNeighbor struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Kind string `json:"kind"`
+	Sig  string `json:"sig"`
+}
+
+// PackPeripheral is one Tier 3 file summary in a pack result.
+type PackPeripheral struct {
+	Path    string `json:"path"`
+	Symbols string `json:"symbols"`
+}
+
+// PackResult is the wire payload for the pack operation.
+type PackResult struct {
+	TokensUsed int              `json:"tokensUsed"`
+	Budget     int              `json:"budget"`
+	Tokenizer  string           `json:"tokenizer"`
+	Tier1      int              `json:"tier1"`
+	Tier2      int              `json:"tier2"`
+	Tier3      int              `json:"tier3"`
+	Focal      []PackFocal      `json:"focal"`
+	Neighbors  []PackNeighbor   `json:"neighbors"`
+	Peripheral []PackPeripheral `json:"peripheral"`
+}
+
+// TokenSpan maps a contiguous slice of token IDs to a source chunk.
+type TokenSpan struct {
+	Tier       int    `json:"tier"`
+	SymbolID   uint64 `json:"symbolId,omitempty"`
+	Path       string `json:"path"`
+	StartLine  int    `json:"startLine,omitempty"`
+	EndLine    int    `json:"endLine,omitempty"`
+	StartToken int    `json:"startToken"`
+	EndToken   int    `json:"endToken"`
+	ChunkHash  string `json:"chunkHash"`
+}
+
+// TokensResult is the wire payload for the tokens operation.
+type TokensResult struct {
+	Format     string      `json:"format"`
+	Tokenizer  string      `json:"tokenizer"`
+	Budget     int         `json:"budget"`
+	TokensUsed int         `json:"tokensUsed"`
+	IDs        []uint32    `json:"ids"`
+	Spans      []TokenSpan `json:"spans"`
+}
+
 // Response is the socket success or failure object.
 type Response struct {
-	OK        bool     `json:"ok"`
-	Partial   bool     `json:"partial"`
-	Scanned   bool     `json:"scanned,omitempty"`
-	Truncated bool     `json:"truncated"`
-	Hits      []Hit    `json:"hits,omitempty"`
-	Symbols   []Ref    `json:"symbols,omitempty"`
-	Edges     []Ref    `json:"edges,omitempty"`
-	Ambiguous []Ref    `json:"ambiguous,omitempty"`
-	Lines     []string `json:"lines,omitempty"`
-	Status    Status   `json:"status"`
-	Error     *Error   `json:"error,omitempty"`
+	OK        bool          `json:"ok"`
+	Partial   bool          `json:"partial"`
+	Scanned   bool          `json:"scanned,omitempty"`
+	Truncated bool          `json:"truncated"`
+	Hits      []Hit         `json:"hits,omitempty"`
+	Symbols   []Ref         `json:"symbols,omitempty"`
+	Edges     []Ref         `json:"edges,omitempty"`
+	Ambiguous []Ref         `json:"ambiguous,omitempty"`
+	Lines     []string      `json:"lines,omitempty"`
+	Pack      *PackResult   `json:"pack,omitempty"`
+	Tokens    *TokensResult `json:"tokens,omitempty"`
+	Status    Status        `json:"status"`
+	Error     *Error        `json:"error,omitempty"`
 }
 
 // WriteFrame writes a 4-byte big-endian length and a JSON payload.
@@ -385,6 +455,201 @@ func FormatMap(resp Response, fields ...string) string {
 	}
 	cols := mapCols(fields)
 	b.WriteString(table("symbols", cols, refRows(resp.Symbols, cols...)))
+	return b.String()
+}
+
+// FormatPack renders a 3-tier context pack in TOON.
+func FormatPack(resp Response, fields []string) string {
+	pack := resp.Pack
+	if pack == nil {
+		pack = &PackResult{}
+	}
+	var b strings.Builder
+	b.WriteString(header(resp))
+	fmt.Fprintf(&b, "tokenizer: %s\n", pack.Tokenizer)
+	fmt.Fprintf(&b, "tokens: %d/%d\n", pack.TokensUsed, pack.Budget)
+	fmt.Fprintf(&b, "tier1: %d\n", pack.Tier1)
+	fmt.Fprintf(&b, "tier2: %d\n", pack.Tier2)
+	fmt.Fprintf(&b, "tier3: %d\n", pack.Tier3)
+
+	cols := packFocalCols(fields)
+	focalRows := make([][]string, len(pack.Focal))
+	for i, item := range pack.Focal {
+		row := make([]string, len(cols))
+		for j, col := range cols {
+			switch col {
+			case "path":
+				row[j] = item.Path
+			case "line":
+				row[j] = fmt.Sprintf("%d", item.Line)
+			case "kind":
+				row[j] = item.Kind
+			case "name":
+				row[j] = item.Name
+			case "tokens":
+				row[j] = fmt.Sprintf("%d", item.Tokens)
+			case "chunk_hash":
+				row[j] = item.ChunkHash
+			case "code":
+				row[j] = item.Code
+			}
+		}
+		focalRows[i] = row
+	}
+	b.WriteString(toonTable("focal", cols, focalRows))
+
+	neighborRows := make([][]string, len(pack.Neighbors))
+	for i, item := range pack.Neighbors {
+		neighborRows[i] = []string{item.Path, fmt.Sprintf("%d", item.Line), item.Kind, item.Sig}
+	}
+	b.WriteString(toonTable("neighbors", []string{"path", "line", "kind", "sig"}, neighborRows))
+
+	periphRows := make([][]string, len(pack.Peripheral))
+	for i, item := range pack.Peripheral {
+		periphRows[i] = []string{item.Path, item.Symbols}
+	}
+	b.WriteString(toonTable("peripheral", []string{"path", "symbols"}, periphRows))
+	b.WriteString(list("help", []string{"Run `phonon callers <name>`"}))
+	return b.String()
+}
+
+func packFocalCols(fields []string) []string {
+	defaults := []string{"path", "line", "kind", "name", "tokens", "code"}
+	if len(fields) == 0 {
+		return defaults
+	}
+	want := map[string]bool{}
+	for _, f := range fields {
+		want[f] = true
+	}
+	var cols []string
+	for _, col := range []string{"path", "line", "kind", "name", "tokens", "chunk_hash", "code"} {
+		if want[col] {
+			cols = append(cols, col)
+		}
+	}
+	if len(cols) == 0 {
+		return defaults
+	}
+	return cols
+}
+
+func toonTable(name string, cols []string, rows [][]string) string {
+	if len(rows) == 0 {
+		return fmt.Sprintf("%s[0]:\n", name)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s[%d]{%s}:\n", name, len(rows), strings.Join(cols, ","))
+	for _, row := range rows {
+		b.WriteString("  ")
+		for i, cell := range row {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(EscapeTOON(cell))
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// EscapeTOON quotes and escapes a TOON table cell per TOON string rules
+// (quoting empty strings, leading/trailing spaces, delimiters/brackets/colons/
+// hashes/backslashes, and controls using only \", \\, \n, \r, \t, \u00xx).
+func EscapeTOON(cell string) string {
+	if !needsTOONQuote(cell) {
+		return cell
+	}
+	var b strings.Builder
+	b.Grow(len(cell) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(cell); {
+		r, w := utf8.DecodeRuneInString(cell[i:])
+		if r == utf8.RuneError && w == 1 {
+			b.WriteString(`\ufffd`)
+			i++
+			continue
+		}
+		switch r {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04x`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+		i += w
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func needsTOONQuote(cell string) bool {
+	if cell == "" || !utf8.ValidString(cell) {
+		return true
+	}
+	first, _ := utf8.DecodeRuneInString(cell)
+	last, _ := utf8.DecodeLastRuneInString(cell)
+	if unicode.IsSpace(first) || unicode.IsSpace(last) {
+		return true
+	}
+	for _, r := range cell {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+		switch r {
+		case ',', '"', '{', '}', '[', ']', ':', '\\', '#':
+			return true
+		}
+	}
+	return false
+}
+
+// FormatTokens renders exported token IDs and spans in TOON.
+func FormatTokens(resp Response) string {
+	tok := resp.Tokens
+	if tok == nil {
+		tok = &TokensResult{}
+	}
+	var b strings.Builder
+	b.WriteString(header(resp))
+	fmt.Fprintf(&b, "format: %s\n", tok.Format)
+	fmt.Fprintf(&b, "tokenizer: %s\n", tok.Tokenizer)
+	fmt.Fprintf(&b, "tokens: %d/%d\n", tok.TokensUsed, tok.Budget)
+
+	spanRows := make([][]string, len(tok.Spans))
+	for i, sp := range tok.Spans {
+		spanRows[i] = []string{
+			fmt.Sprintf("%d", sp.Tier),
+			sp.Path,
+			fmt.Sprintf("%d", sp.StartToken),
+			fmt.Sprintf("%d", sp.EndToken),
+			sp.ChunkHash,
+		}
+	}
+	b.WriteString(toonTable("spans", []string{"tier", "path", "startToken", "endToken", "chunkHash"}, spanRows))
+	if len(tok.IDs) == 0 {
+		b.WriteString("ids[0]:\n")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "ids[%d]: ", len(tok.IDs))
+	for i, id := range tok.IDs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%d", id)
+	}
+	b.WriteByte('\n')
 	return b.String()
 }
 

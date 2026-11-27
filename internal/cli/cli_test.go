@@ -192,6 +192,101 @@ func TestDefineTOON(t *testing.T) {
 	}
 }
 
+func TestPackAndTokensCLI(t *testing.T) {
+	root := shortRoot(t)
+	body := "package a\n\n// Foo comment\nfunc Foo() int {\n\t// inner comment\n\treturn 42\n}\n\nfunc Bar() int { return Foo() }\n"
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go daemon.Serve(ctx, root)
+	waitSocket(t, root)
+
+	var out bytes.Buffer
+	deadline := time.Now().Add(2 * time.Second)
+	var text string
+	for {
+		out.Reset()
+		code := Run([]string{"pack", "Foo", "--prune", "--root", root}, &out)
+		text = out.String()
+		if code == 0 && strings.Contains(text, "Index ready.") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pack wait failed: exit %d\n%s", code, text)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, want := range []string{"tokenizer: o200k_base", "partial: true", "focal[", "neighbors[", "peripheral["} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("pack TOON missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "// inner comment") {
+		t.Fatalf("pack --prune kept comment:\n%s", text)
+	}
+
+	out.Reset()
+	if code := Run([]string{"pack", "Foo", "--fields", "path,line,name", "--json", "--root", root}, &out); code != 0 {
+		t.Fatalf("pack --json exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), `"pack":{`) || !strings.Contains(out.String(), `"tokenizer":"o200k_base"`) {
+		t.Fatalf("pack --json unexpected:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := Run([]string{"pack", "Foo", "--nope"}, &out); code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
+		t.Fatalf("pack unknown flag exit %d\n%s", code, out.String())
+	}
+
+	out.Reset()
+	if code := Run([]string{"tokens", "Foo", "--format", "ids", "--tokens", "256", "--root", root}, &out); code != 0 {
+		t.Fatalf("tokens TOON exit %d\n%s", code, out.String())
+	}
+	for _, want := range []string{"format: ids", "tokenizer: o200k_base", "spans[", "ids["} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("tokens TOON missing %q:\n%s", want, out.String())
+		}
+	}
+
+	out.Reset()
+	if code := Run([]string{"tokens", "Foo", "--format", "ids", "--json", "--root", root}, &out); code != 0 {
+		t.Fatalf("tokens --json exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), `"tokens":{`) || !strings.Contains(out.String(), `"ids":[`) {
+		t.Fatalf("tokens --json unexpected:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := Run([]string{"tokens", "Foo", "--format", "vec", "--root", root}, &out); code != 1 || !strings.Contains(out.String(), "error: invalid_query") {
+		t.Fatalf("tokens --format vec exit %d\n%s", code, out.String())
+	}
+
+	out.Reset()
+	if code := Run([]string{"tokens", "Foo", "--nope"}, &out); code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
+		t.Fatalf("tokens unknown flag exit %d\n%s", code, out.String())
+	}
+
+	// Relative --tokenizer path is resolved against the client's working directory.
+	clientDir := t.TempDir()
+	tokJSON := `{"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2," ":3},"merges":[]}}`
+	if err := os.WriteFile(filepath.Join(clientDir, "local_tok.json"), []byte(tokJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(clientDir)
+
+	out.Reset()
+	if code := Run([]string{"pack", "Foo", "--tokenizer", "./local_tok.json", "--root", root}, &out); code != 0 || !strings.Contains(out.String(), "tokenizer: local_tok.json") {
+		t.Fatalf("pack relative tokenizer exit %d\n%s", code, out.String())
+	}
+
+	out.Reset()
+	if code := Run([]string{"tokens", "Foo", "--tokenizer", "./local_tok.json", "--root", root}, &out); code != 0 || !strings.Contains(out.String(), "tokenizer: local_tok.json") {
+		t.Fatalf("tokens relative tokenizer exit %d\n%s", code, out.String())
+	}
+}
+
 func shortRoot(t *testing.T) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "ce")

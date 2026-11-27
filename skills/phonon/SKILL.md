@@ -14,6 +14,7 @@ Run the `phonon` CLI in the worktree. It starts that worktree's daemon.
 | Definition | `phonon define NAME` |
 | Callers | `phonon callers NAME` |
 | What to read | `phonon map QUERY` (add `--fields path,line` for locations) |
+| Context pack | `phonon pack QUERY` (exact-budgeted 3-tier symbols, `--prune` to strip comments) |
 | Index state | `phonon status` |
 
 The reply is TOON. When `message` is not `Index ready.`, say that sentence before using the hits.

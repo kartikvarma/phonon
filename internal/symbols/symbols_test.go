@@ -1,6 +1,7 @@
 package symbols
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -218,5 +219,35 @@ func TestEnclosingSkipsTheRegexOutline(t *testing.T) {
 	}
 	if got := Enclosing(syms, 1, 3); got != ID(1, 2) {
 		t.Fatalf("outer %d", got)
+	}
+}
+
+func TestRankFilesIsBitwiseDeterministic(t *testing.T) {
+	view := &store.Snapshot{
+		Files: []store.FileRecord{
+			{ID: 1, Path: "f1.go"}, {ID: 2, Path: "f2.go"}, {ID: 3, Path: "f3.go"},
+			{ID: 4, Path: "f4.go"}, {ID: 5, Path: "f5.go"}, {ID: 6, Path: "f6.go"},
+			{ID: 7, Path: "f7.go"}, {ID: 8, Path: "f8.go"},
+		},
+		Edges: []store.Edge{
+			{Kind: "calls", From: ID(1, 1), To: ID(2, 1)},
+			{Kind: "calls", From: ID(1, 1), To: ID(3, 1)},
+			{Kind: "calls", From: ID(2, 1), To: ID(4, 1)},
+			{Kind: "calls", From: ID(3, 1), To: ID(4, 1)},
+			{Kind: "calls", From: ID(5, 1), To: ID(6, 1)},
+			{Kind: "calls", From: ID(6, 1), To: ID(7, 1)},
+			{Kind: "calls", From: ID(7, 1), To: ID(5, 1)},
+			{Kind: "imports", From: ID(4, 0), To: ID(8, 0)},
+		},
+	}
+	seeds := map[uint32]float64{1: 10, 5: 10}
+	baseline := RankFiles(view, seeds)
+	for run := 0; run < 50; run++ {
+		got := RankFiles(view, seeds)
+		for _, f := range view.Files {
+			if math.Float64bits(got[f.ID]) != math.Float64bits(baseline[f.ID]) {
+				t.Fatalf("run %d file %d rank bits differed: %x vs %x", run, f.ID, math.Float64bits(got[f.ID]), math.Float64bits(baseline[f.ID]))
+			}
+		}
 	}
 }

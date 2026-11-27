@@ -18,6 +18,7 @@ import (
 	"phonon/internal/query"
 	"phonon/internal/store"
 	"phonon/internal/symbols"
+	"phonon/internal/tokens"
 )
 
 func TestFindAfterBuild(t *testing.T) {
@@ -669,5 +670,69 @@ func TestDaemonLogAndTelemetry(t *testing.T) {
 	}
 	if unreadable && !strings.Contains(logText, `ERROR stage=trigram_read path="secret.go"`) {
 		t.Fatalf("daemon.log missing trigram_read error for secret.go:\n%s", logText)
+	}
+}
+
+func TestDaemonMapUsesExactBPETokens(t *testing.T) {
+	root := t.TempDir()
+	// "func AlphaBetaGammaDelta(a, b, c, d, e, f int) int" is 50 bytes (byte/4 = 13),
+	// whereas o200k_base encodes it in more tokens because of punctuation/separators.
+	sig1 := "func Alpha(a, b, c, d, e, f, g, h int) int {"
+	sig2 := "func Beta() int {"
+	src := "package alpha\n" + sig1 + "\n\treturn 0\n}\n" + sig2 + "\n\treturn 1\n}\n"
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	tok := tokens.Default()
+	cost1 := tok.Count(sig1)
+	cost2 := tok.Count(sig2)
+	byteEst := (len(sig1)+3)/4 + (len(sig2)+3)/4
+	if byteEst >= cost1+cost2 {
+		t.Fatalf("fixture should have BPE cost (%d) > byte/4 estimate (%d)", cost1+cost2, byteEst)
+	}
+
+	// Budget fits sig1 + sig2 under the 4-byte estimate, but only sig1 under exact BPE.
+	budget := cost1 + cost2 - 1
+	if budget < byteEst {
+		budget = byteEst
+	}
+	if budget >= cost1+cost2 {
+		t.Fatalf("unexpected budget %d vs %d", budget, cost1+cost2)
+	}
+	resp := d.Handle(t.Context(), query.Request{
+		Op:     "map",
+		Query:  "Alpha",
+		Budget: budget,
+	})
+	if !resp.OK {
+		t.Fatalf("map failed: %+v", resp.Error)
+	}
+	if len(resp.Lines) != 1 || resp.Lines[0] != sig1 {
+		t.Fatalf("expected only sig1 within exact BPE budget %d (cost1=%d cost2=%d), got %q", budget, cost1, cost2, resp.Lines)
+	}
+}
+
+func TestDaemonRejectsRelativeTokenizerPath(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nfunc Hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"map", "pack", "tokens"} {
+		resp := d.Handle(t.Context(), query.Request{
+			Op:        op,
+			Query:     "Hello",
+			Tokenizer: "./tokenizer.json",
+		})
+		if resp.OK || resp.Error == nil || resp.Error.Code != "invalid_query" {
+			t.Fatalf("%s with relative tokenizer: expected invalid_query, got %+v", op, resp)
+		}
 	}
 }

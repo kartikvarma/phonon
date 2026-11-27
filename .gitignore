@@ -9,3 +9,6 @@
 
 # Harness local memory
 workspace.yml
+
+# macOS
+.DS_Store
