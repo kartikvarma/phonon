@@ -9,6 +9,7 @@ import (
 type ModelSpec struct {
 	ID            string
 	Quantization  string
+	Quantizations []string
 	Pooling       string
 	QueryPrefix   string
 	DocRaw        bool
@@ -21,18 +22,20 @@ type ModelSpec struct {
 
 var profiles = map[string]ModelSpec{
 	"gemma2": {
-		ID:           "gemma2",
-		Quantization: "q8",
-		Pooling:      "mean",
-		QueryPrefix:  "task: code retrieval | query: ",
-		NativeDims:   768,
-		DefaultDims:  256,
-		MaxTokens:    2048,
-		MinRAMGB:     4,
+		ID:            "gemma2",
+		Quantization:  "q8",
+		Quantizations: []string{"q8", "q4"},
+		Pooling:       "mean",
+		QueryPrefix:   "task: code retrieval | query: ",
+		NativeDims:    768,
+		DefaultDims:   256,
+		MaxTokens:     2048,
+		MinRAMGB:      4,
 	},
 	"qwen3": {
 		ID:            "qwen3",
 		Quantization:  "q8",
+		Quantizations: []string{"q8"},
 		Pooling:       "last",
 		QueryPrefix:   "Instruct: Given a code search query, retrieve relevant code snippets and symbols that answer the query\nQuery: ",
 		DocRaw:        true,
@@ -72,20 +75,15 @@ func (s ModelSpec) FormatDoc(path, symbol, code string) string {
 
 // CheckQuantization rejects weight types the profile cannot run.
 func (s ModelSpec) CheckQuantization(q string) error {
-	switch s.ID {
-	case "gemma2":
-		if q == "q8" || q == "q4" {
-			return nil
-		}
-		return fmt.Errorf("gemma2 rejects quantization %q", q)
-	case "qwen3":
-		if q == "q8" {
-			return nil
-		}
-		return fmt.Errorf("qwen3 rejects quantization %q", q)
-	default:
+	if len(s.Quantizations) == 0 {
 		return fmt.Errorf("embeddings disabled")
 	}
+	for _, allowed := range s.Quantizations {
+		if q == allowed {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s rejects quantization %q", s.ID, q)
 }
 
 // Allowed reports whether this profile may be selected for the machine.
@@ -134,8 +132,18 @@ func keep(i int, mask []bool) bool {
 	return i < len(mask) && mask[i]
 }
 
+func maskFits(hidden [][]float32, mask []bool) error {
+	if mask != nil && len(mask) != len(hidden) {
+		return fmt.Errorf("mask length %d, want %d tokens", len(mask), len(hidden))
+	}
+	return nil
+}
+
 func meanPool(hidden [][]float32, mask []bool, width int) ([]float32, error) {
-	acc := make([]float32, width)
+	if err := maskFits(hidden, mask); err != nil {
+		return nil, err
+	}
+	acc := make([]float64, width)
 	n := 0
 	for i, row := range hidden {
 		if !keep(i, mask) {
@@ -145,21 +153,25 @@ func meanPool(hidden [][]float32, mask []bool, width int) ([]float32, error) {
 			return nil, fmt.Errorf("token %d has %d dims, want %d", i, len(row), width)
 		}
 		for d, x := range row {
-			acc[d] += x
+			acc[d] += float64(x)
 		}
 		n++
 	}
 	if n == 0 {
 		return nil, fmt.Errorf("no tokens to pool")
 	}
-	scale := 1 / float32(n)
+	scale := 1 / float64(n)
+	out := make([]float32, width)
 	for d := range acc {
-		acc[d] *= scale
+		out[d] = float32(acc[d] * scale)
 	}
-	return acc, nil
+	return out, nil
 }
 
 func lastPool(hidden [][]float32, mask []bool, width int) ([]float32, error) {
+	if err := maskFits(hidden, mask); err != nil {
+		return nil, err
+	}
 	for i := len(hidden) - 1; i >= 0; i-- {
 		if !keep(i, mask) {
 			continue

@@ -3,6 +3,7 @@ package embed
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,7 +30,7 @@ type Backend interface {
 
 // NewFakeBackend returns a deterministic backend. The none profile is rejected.
 func NewFakeBackend(spec ModelSpec) (Backend, error) {
-	if spec.ID == "none" {
+	if spec.ID == "" || spec.ID == "none" || spec.DefaultDims <= 0 {
 		return nil, fmt.Errorf("embeddings disabled")
 	}
 	return &fakeBackend{spec: spec}, nil
@@ -142,10 +143,25 @@ func encodeQueries(spec ModelSpec, tok tokens.Tokenizer, inputs []string) [][]ui
 }
 
 func hashUnit(text string, dims int) []float32 {
-	digest := sha256.Sum256([]byte(text))
 	raw := make([]float32, dims)
-	for i := range raw {
-		raw[i] = float32(digest[i%len(digest)])
+	h := sha256.New()
+	var n uint32
+	var block []byte
+	var ctr [4]byte
+	for i := 0; i < dims; {
+		binary.LittleEndian.PutUint32(ctr[:], n)
+		n++
+		h.Reset()
+		_, _ = h.Write([]byte(text))
+		_, _ = h.Write(ctr[:])
+		block = h.Sum(block[:0])
+		for _, b := range block {
+			if i == dims {
+				break
+			}
+			raw[i] = float32(int(b) - 128)
+			i++
+		}
 	}
 	return normalize(raw)
 }

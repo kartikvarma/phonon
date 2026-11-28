@@ -22,6 +22,9 @@ import (
 
 var spawnPrefetch = embed.SpawnPrefetch
 
+// modelPinned reports whether the artifact table has URL and SHA-256 pins.
+var modelPinned = embed.Pinned
+
 // openSetupTTY is the model prompt. Production opens /dev/tty so `curl | bash` still asks.
 var openSetupTTY = func() (io.ReadWriteCloser, error) {
 	return os.OpenFile("/dev/tty", os.O_RDWR, 0)
@@ -107,6 +110,10 @@ func runSetup(args []string, stdout io.Writer) int {
 	yes := fs.Bool("yes", false, "skip the prompt")
 	help := fs.Bool("help", false, "show help")
 	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, setupHelp)
+			return 0
+		}
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
 		return 2
 	}
@@ -133,19 +140,23 @@ func runSetup(args []string, stdout io.Writer) int {
 		dims = 256
 	}
 	if err := embed.SaveConfig(embed.Config{Model: id, Dims: dims, Accelerator: "auto"}); err != nil {
-		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
 		return 1
 	}
 	if id == "none" {
 		return 0
 	}
+	if !modelPinned(id) {
+		fmt.Fprint(stdout, "prefetch skipped: artifact digests are not pinned\n")
+		return 0
+	}
 	exe, err := os.Executable()
 	if err != nil {
-		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
 		return 1
 	}
 	if err := spawnPrefetch(exe, id); err != nil {
-		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
 		return 1
 	}
 	return 0
@@ -160,6 +171,7 @@ func selectModel(flagModel string, yes bool) (string, error) {
 		if tty, err := openSetupTTY(); err == nil {
 			defer tty.Close()
 			fmt.Fprint(tty, embed.OfferText(h))
+			fmt.Fprint(tty, "Select model [1]: ")
 			return embed.Choose(h, "", tty)
 		}
 	}
@@ -180,6 +192,10 @@ func runPrefetch(args []string, stdout io.Writer) int {
 	model := fs.String("model", "", "gemma2 or qwen3")
 	help := fs.Bool("help", false, "show help")
 	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, prefetchHelp)
+			return 0
+		}
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
 		return 2
 	}
@@ -210,11 +226,11 @@ func runPrefetch(args []string, stdout io.Writer) int {
 	}
 	cache, err := embed.CacheDir()
 	if err != nil {
-		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
 		return 1
 	}
 	if err := embed.Prefetch(context.Background(), id, cache, embed.Artifacts(id), nil); err != nil {
-		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
 		return 1
 	}
 	return 0

@@ -9,6 +9,12 @@ import (
 	"testing"
 )
 
+func TestEmbeddingsEnabled(t *testing.T) {
+	if !EmbeddingsEnabled() {
+		t.Fatal("embeddings disabled")
+	}
+}
+
 func TestOpenBackendMissingLibrary(t *testing.T) {
 	spec, err := Lookup("gemma2")
 	if err != nil {

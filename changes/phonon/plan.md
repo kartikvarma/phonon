@@ -109,7 +109,7 @@ Implement `internal/tokens` with native BPE tokenization (`o200k_base`, `cl100k_
 
 Branch `embed-runtime` off `dev`. One pull request into `dev`. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "Model profiles", "Hardware runtime", and "Install setup & background prefetch". Chunking, `vectors.bin`, the `embedding` indexer phase, hybrid rank, and `tokens --format vec` are later slices. This slice does not call the network in tests.
 
-Goal: a machine can select `gemma2`, `qwen3`, or `none`, load ONNX Runtime with `purego` when the cache has it, and download pinned artifacts after install without blocking the shell. Lexical and symbol commands keep working when the runtime or the model is missing, and when the binary is built with `-tags noembed`.
+Goal: a machine can select `gemma2`, `qwen3`, or `none`, dlopen ONNX Runtime with `purego` when the cache has the shared library, and download pinned artifacts after install without blocking the shell. This slice closes the library handle after `Dlopen` and does not create an ORT session or run a graph. Lexical and symbol commands keep working when the runtime or the model is missing, and when the binary is built with `-tags noembed`. `phonon setup` writes the config and spawns `phonon prefetch` only after every artifact URL and SHA-256 digest is pinned.
 
 | Task | Owns | File |
 |---|---|---|

@@ -11,6 +11,9 @@ import (
 	"github.com/ebitengine/purego"
 )
 
+// EmbeddingsEnabled is false when the binary is built with -tags noembed.
+func EmbeddingsEnabled() bool { return true }
+
 func ortLibName() string {
 	if runtime.GOOS == "darwin" {
 		return "libonnxruntime.dylib"
@@ -37,7 +40,8 @@ func OpenBackend(spec ModelSpec, cacheDir string, log func(string)) (Backend, er
 	if err != nil {
 		return nil, fmt.Errorf("onnx runtime %s: %w", path, err)
 	}
-	// ponytail: no ORT session yet, close the handle and fail. Create the session in this function when inference lands.
+	// This slice only checks that the shared library loads. The handle is closed
+	// here; an ORT session is not created.
 	defer purego.Dlclose(handle)
 	if _, err = selectProvider(providersFor(runtime.GOOS, runtime.GOARCH), func(string) error {
 		return fmt.Errorf("session unavailable")

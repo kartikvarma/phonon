@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +21,18 @@ import (
 	"phonon/internal/symbols"
 	"phonon/internal/tokens"
 )
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "phonon-daemon-test-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("PHONON_CONFIG_DIR", filepath.Join(dir, "config"))
+	os.Setenv("PHONON_CACHE_DIR", filepath.Join(dir, "cache"))
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
 
 func TestFindAfterBuild(t *testing.T) {
 	root := t.TempDir()
@@ -48,6 +59,9 @@ func TestFindAfterBuild(t *testing.T) {
 }
 
 func TestStatusReportsLivePrefetch(t *testing.T) {
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
 	t.Setenv("PHONON_MODEL", "")
 
 	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
@@ -61,16 +75,17 @@ func TestStatusReportsLivePrefetch(t *testing.T) {
 	if err := os.MkdirAll(models, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	release, err := embed.HoldLock(cache, "gemma2")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
-		os.Remove(filepath.Join(models, "gemma2.lock"))
+		release()
 		os.Remove(filepath.Join(models, "gemma2.progress"))
 		if path, err := embed.ConfigPath(); err == nil {
 			os.Remove(path)
 		}
 	})
-	if err := os.WriteFile(filepath.Join(models, "gemma2.lock"), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(models, "gemma2.progress"), []byte("40"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -84,11 +99,15 @@ func TestStatusReportsLivePrefetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := d.Handle(t.Context(), query.Request{Op: "status"})
-	if !st.OK || st.Status.Message != "Index ready. Downloading gemma2 (40%)." {
-		t.Fatalf("%+v", st.Status)
-	}
-	if st.Status.Model != "gemma2" || st.Status.Accelerator != "auto" {
-		t.Fatalf("%+v", st.Status)
+	if embed.EmbeddingsEnabled() {
+		if !st.OK || st.Status.Message != "Index ready. Downloading gemma2 (40%)." {
+			t.Fatalf("%+v", st.Status)
+		}
+		if st.Status.Model != "gemma2" || st.Status.Accelerator != "auto" {
+			t.Fatalf("%+v", st.Status)
+		}
+	} else if !st.OK || st.Status.Message != "Index ready." || st.Status.Model != "" || st.Status.Accelerator != "" {
+		t.Fatalf("noembed %+v", st.Status)
 	}
 	raw, err := json.Marshal(st.Status)
 	if err != nil {
@@ -114,6 +133,40 @@ func TestStatusReportsLivePrefetch(t *testing.T) {
 	st = d.Handle(t.Context(), query.Request{Op: "status"})
 	if st.Status.Message != "Index ready." || st.Status.Model != "" || st.Status.Accelerator != "" {
 		t.Fatalf("none %+v", st.Status)
+	}
+}
+
+func TestStatusDropsStaleModelCache(t *testing.T) {
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "")
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, t.TempDir())
+	st := d.Handle(t.Context(), query.Request{Op: "status"})
+	if embed.EmbeddingsEnabled() {
+		if st.Status.Model != "gemma2" {
+			t.Fatalf("%+v", st.Status)
+		}
+		t.Setenv("PHONON_MODEL", "qwen3")
+		st = d.Handle(t.Context(), query.Request{Op: "status"})
+		if st.Status.Model != "qwen3" {
+			t.Fatalf("env %+v", st.Status)
+		}
+	}
+	path, err := embed.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PHONON_MODEL", "")
+	st = d.Handle(t.Context(), query.Request{Op: "status"})
+	if st.Status.Model != "" || st.Status.Accelerator != "" {
+		t.Fatalf("deleted %+v", st.Status)
 	}
 }
 

@@ -3,6 +3,7 @@ package embed
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
@@ -37,6 +38,9 @@ func TestNewFakeBackendNone(t *testing.T) {
 	}
 	if _, err := NewFakeBackend(spec); err == nil {
 		t.Fatal("none accepted")
+	}
+	if _, err := NewFakeBackend(ModelSpec{}); err == nil {
+		t.Fatal("empty spec accepted")
 	}
 }
 
@@ -91,6 +95,20 @@ func TestFakeBackendDeterministicUnitVectors(t *testing.T) {
 	}
 	if n := l2(first[0]); math.Abs(n-1) > 1e-5 {
 		t.Fatalf("norm = %v", n)
+	}
+	if signBits(first[0]) == signBits(first[1]) {
+		t.Fatal("sign sketches match")
+	}
+	var neg, pos bool
+	for _, v := range first[0] {
+		if v < 0 {
+			neg = true
+		} else {
+			pos = true
+		}
+	}
+	if !neg || !pos {
+		t.Fatal("expected both signs")
 	}
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
@@ -264,12 +282,37 @@ const miniTokenizer = `{
 }`
 
 func shaUnit(text string, dims int) []float32 {
-	digest := sha256.Sum256([]byte(text))
 	raw := make([]float32, dims)
-	for i := range raw {
-		raw[i] = float32(digest[i%len(digest)])
+	h := sha256.New()
+	var n uint32
+	var block []byte
+	var ctr [4]byte
+	for i := 0; i < dims; {
+		binary.LittleEndian.PutUint32(ctr[:], n)
+		n++
+		h.Reset()
+		_, _ = h.Write([]byte(text))
+		_, _ = h.Write(ctr[:])
+		block = h.Sum(block[:0])
+		for _, b := range block {
+			if i == dims {
+				break
+			}
+			raw[i] = float32(int(b) - 128)
+			i++
+		}
 	}
 	return normalize(raw)
+}
+
+func signBits(v []float32) string {
+	b := make([]byte, (len(v)+7)/8)
+	for i, x := range v {
+		if x >= 0 {
+			b[i/8] |= 1 << (i % 8)
+		}
+	}
+	return string(b)
 }
 
 func l2(v []float32) float64 {

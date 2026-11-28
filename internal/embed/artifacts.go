@@ -13,8 +13,13 @@ type Artifact struct {
 }
 
 // Artifacts is the download table for model. URL and SHA256 stay empty until pinned.
+// model.onnx_data matches the weights name in the embeddings design.
 func Artifacts(model string) []Artifact {
-	if model != "gemma2" && model != "qwen3" {
+	if model == "" {
+		return nil
+	}
+	spec, err := Lookup(model)
+	if err != nil || spec.ID == "none" {
 		return nil
 	}
 	lib := "libonnxruntime.so"
@@ -24,7 +29,21 @@ func Artifacts(model string) []Artifact {
 	return []Artifact{
 		{Name: lib},
 		{Name: "model.onnx"},
-		{Name: "model.onnx.data"},
+		{Name: "model.onnx_data"},
 		{Name: "tokenizer.json"},
 	}
+}
+
+// Pinned reports whether every artifact for model has a URL and a SHA-256 digest.
+func Pinned(model string) bool {
+	arts := Artifacts(model)
+	if len(arts) == 0 {
+		return false
+	}
+	for _, a := range arts {
+		if a.URL == "" || a.SHA256 == "" {
+			return false
+		}
+	}
+	return true
 }

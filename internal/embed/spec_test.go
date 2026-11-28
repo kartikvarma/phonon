@@ -97,6 +97,21 @@ func TestQwen3LastTokenPool(t *testing.T) {
 	}
 }
 
+func TestPoolRejectsShortMask(t *testing.T) {
+	spec, err := Lookup("gemma2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = spec.Pool([][]float32{filled(768, 1), filled(768, 1)}, []bool{true}, 8)
+	if err == nil || !strings.Contains(err.Error(), "mask length") {
+		t.Fatalf("err = %v", err)
+	}
+	_, err = spec.Pool([][]float32{filled(768, 1)}, []bool{true, false}, 8)
+	if err == nil || !strings.Contains(err.Error(), "mask length") {
+		t.Fatalf("long mask err = %v", err)
+	}
+}
+
 func filled(n int, v float32) []float32 {
 	out := make([]float32, n)
 	for i := range out {

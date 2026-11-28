@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -15,29 +17,17 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// configRoot and cacheRoot replace the user dirs when tests set them.
+const defaultMeminfo = "/proc/meminfo"
+
 // meminfoPath points Probe at a temp file instead of /proc/meminfo.
-var (
-	configRoot  string
-	cacheRoot   string
-	meminfoPath = "/proc/meminfo"
-)
-
-func init() {
-	// Test binaries must not read or write the real user config and cache.
-	if !strings.HasSuffix(os.Args[0], ".test") {
-		return
-	}
-	dir, err := os.MkdirTemp("", "phonon-dirs-")
-	if err != nil {
-		return
-	}
-	configRoot = dir
-	cacheRoot = filepath.Join(dir, "cache")
-}
+var meminfoPath = defaultMeminfo
 
 // Hardware is the machine snapshot setup uses to phrase the model prompt.
 type Hardware struct {
@@ -84,10 +74,16 @@ func Choose(h Hardware, model string, tty io.Reader) (string, error) {
 // Prefetch downloads artifacts into cacheDir. An empty list or SHA256 fails
 // before any request. A bad digest deletes the temp file.
 func Prefetch(ctx context.Context, model, cacheDir string, artifacts []Artifact, client *http.Client) error {
+	if err := validateModel(model); err != nil {
+		return err
+	}
 	if len(artifacts) == 0 {
 		return fmt.Errorf("no artifacts")
 	}
 	for _, a := range artifacts {
+		if err := validateArtifactName(a.Name); err != nil {
+			return err
+		}
 		if a.SHA256 == "" {
 			return fmt.Errorf("empty sha256 for %s", a.Name)
 		}
@@ -103,7 +99,7 @@ func Prefetch(ctx context.Context, model, cacheDir string, artifacts []Artifact,
 	defer releaseLock(lockPath)
 	progressPath := filepath.Join(modelDir, model+".progress")
 	if client == nil {
-		client = http.DefaultClient
+		client = prefetchHTTPClient()
 	}
 	n := len(artifacts)
 	for i, a := range artifacts {
@@ -113,6 +109,37 @@ func Prefetch(ctx context.Context, model, cacheDir string, artifacts []Artifact,
 	}
 	writeProgress(progressPath, 100)
 	return nil
+}
+
+func validateModel(model string) error {
+	return validateName(model, "model")
+}
+
+func validateArtifactName(name string) error {
+	return validateName(name, "artifact")
+}
+
+func validateName(name, kind string) error {
+	if name == "" || name == "." || name == ".." || name != filepath.Base(name) || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("invalid %s %q", kind, name)
+	}
+	return nil
+}
+
+func prefetchHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 30 * time.Minute,
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+		},
+	}
 }
 
 func artifactPath(cacheDir, model, name string) string {
@@ -133,6 +160,10 @@ func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest
 		}
 	}
 	writeProgress(progressPath, base)
+	if sum, err := hashFile(dest); err == nil && strings.EqualFold(sum, strings.TrimSpace(a.SHA256)) {
+		writeProgress(progressPath, base+span)
+		return nil
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
 	if err != nil {
 		return err
@@ -178,56 +209,90 @@ func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest
 	return nil
 }
 
-func createLock(path string) error {
-	pid := strconv.Itoa(os.Getpid())
-	for try := 0; try < 2; try++ {
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err == nil {
-			_, werr := f.WriteString(pid)
-			cerr := f.Close()
-			if werr != nil || cerr != nil {
-				releaseLock(path)
-				if werr != nil {
-					return werr
-				}
-				return cerr
-			}
-			return nil
-		}
-		if !os.IsExist(err) {
-			return err
-		}
-		if lockHeld(path) {
-			return fmt.Errorf("%s: prefetch in progress", filepath.Base(path))
-		}
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
+var (
+	procMu   sync.Mutex
+	procHeld = map[string]*os.File{}
+)
+
+func lockBusy(path string) error {
 	return fmt.Errorf("%s: prefetch in progress", filepath.Base(path))
 }
 
-func releaseLock(path string) {
-	body, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	if strings.TrimSpace(string(body)) != strconv.Itoa(os.Getpid()) {
-		return
-	}
-	os.Remove(path)
+func flockBusy(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK)
 }
 
-func lockHeld(path string) bool {
-	body, err := os.ReadFile(path)
+// createLock holds an exclusive flock until releaseLock. The flock, not the
+// PID inside the file, decides whether a download is live. procHeld covers
+// two callers in one process, where a second flock can succeed.
+func createLock(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
-		return false
+		return err
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(body)))
-	if err != nil {
-		return false
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		if flockBusy(err) {
+			return lockBusy(path)
+		}
+		return err
 	}
-	return pidAlive(pid)
+	if err := writeLockPID(f); err != nil {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		f.Close()
+		return err
+	}
+	procMu.Lock()
+	if _, ok := procHeld[path]; ok {
+		procMu.Unlock()
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		f.Close()
+		return lockBusy(path)
+	}
+	procHeld[path] = f
+	procMu.Unlock()
+	return nil
+}
+
+func writeLockPID(f *os.File) error {
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, err := f.WriteString(strconv.Itoa(os.Getpid()))
+	return err
+}
+
+func releaseLock(path string) {
+	procMu.Lock()
+	f := procHeld[path]
+	delete(procHeld, path)
+	procMu.Unlock()
+	if f == nil {
+		return
+	}
+	_ = os.Remove(path)
+	_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	f.Close()
+}
+
+// HoldLock acquires the prefetch lock until release. DownloadStatus reports
+// the model active while the lock is held.
+func HoldLock(cacheDir, model string) (func(), error) {
+	if err := validateModel(model); err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(cacheDir, "models")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, model+".lock")
+	if err := createLock(path); err != nil {
+		return nil, err
+	}
+	return func() { releaseLock(path) }, nil
 }
 
 func hashFile(path string) (string, error) {
@@ -273,15 +338,30 @@ func copyProgress(dst io.Writer, src io.Reader, total int64, progressPath string
 }
 
 // DownloadStatus reports an in-progress prefetch. It does not start one.
-// A lock is active only while its PID is alive.
+// A lock is active only while its flock is held. A leftover PID file is not.
 func DownloadStatus(cacheDir, model string) (active bool, pct int) {
-	body, err := os.ReadFile(filepath.Join(cacheDir, "models", model+".lock"))
-	if err != nil {
+	if err := validateModel(model); err != nil {
 		return false, 0
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(body)))
-	if err != nil || !pidAlive(pid) {
-		return false, 0
+	path := filepath.Join(cacheDir, "models", model+".lock")
+	procMu.Lock()
+	_, held := procHeld[path]
+	procMu.Unlock()
+	if !held {
+		f, err := os.Open(path)
+		if err != nil {
+			return false, 0
+		}
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+			f.Close()
+			return false, 0
+		}
+		f.Close()
+		if !flockBusy(err) {
+			return false, 0
+		}
 	}
 	raw, err := os.ReadFile(filepath.Join(cacheDir, "models", model+".progress"))
 	if err != nil {
@@ -300,18 +380,6 @@ func DownloadStatus(cacheDir, model string) (active bool, pct int) {
 	return true, n
 }
 
-func pidAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	proc, err := os.FindProcess(pid)
-	if err != nil || proc == nil {
-		return false
-	}
-	err = proc.Signal(syscall.Signal(0))
-	return err == nil || err == syscall.EPERM
-}
-
 func writeProgress(path string, pct int) {
 	if pct < 0 {
 		pct = 0
@@ -319,10 +387,15 @@ func writeProgress(path string, pct int) {
 	if pct > 100 {
 		pct = 100
 	}
-	_ = os.WriteFile(path, []byte(strconv.Itoa(pct)), 0o644)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(pct)), 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 // Config is os.UserConfigDir()/phonon/config.json.
+// PHONON_CONFIG_DIR replaces the user config directory for one process.
 type Config struct {
 	Model       string `json:"model"`
 	Dims        int    `json:"dims"`
@@ -330,9 +403,10 @@ type Config struct {
 }
 
 // CacheDir is os.UserCacheDir()/phonon, the same directory OpenBackend calls cacheDir.
+// PHONON_CACHE_DIR replaces that directory for one process.
 func CacheDir() (string, error) {
-	if cacheRoot != "" {
-		return cacheRoot, nil
+	if d := os.Getenv("PHONON_CACHE_DIR"); d != "" {
+		return d, nil
 	}
 	base, err := os.UserCacheDir()
 	if err != nil {
@@ -345,9 +419,9 @@ func CacheDir() (string, error) {
 func ConfigPath() (string, error) { return configFile() }
 
 func configFile() (string, error) {
-	root := configRoot
-	var err error
+	root := os.Getenv("PHONON_CONFIG_DIR")
 	if root == "" {
+		var err error
 		root, err = os.UserConfigDir()
 		if err != nil {
 			return "", err
@@ -405,13 +479,15 @@ func Probe() Hardware {
 }
 
 func ramGB() int {
-	if n, ok := readMeminfoGB(meminfoPath); ok {
-		return n
-	}
-	if runtime.GOOS == "darwin" {
-		if n, ok := sysctlRAMGB(); ok {
+	// A test fixture replaces meminfoPath. Production darwin reads hw.memsize
+	// and does not look for /proc/meminfo first.
+	if meminfoPath != defaultMeminfo || runtime.GOOS != "darwin" {
+		if n, ok := readMeminfoGB(meminfoPath); ok {
 			return n
 		}
+	}
+	if n, ok := sysctlRAMGB(); ok {
+		return n
 	}
 	return 0
 }
@@ -439,30 +515,28 @@ func readMeminfoGB(path string) (int, bool) {
 	return 0, false
 }
 
-func sysctlRAMGB() (int, bool) {
-	out, err := exec.Command("sysctl", "-n", "hw.memsize").Output()
-	if err != nil {
-		return 0, false
-	}
-	n, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
-	if err != nil || n == 0 {
-		return 0, false
-	}
-	return int(n / (1 << 30)), true
+func detectAccel() (bool, string) {
+	return accelFromDevices(runtime.GOOS, runtime.GOARCH, func(name string) bool {
+		_, err := os.Stat("/dev/" + name)
+		return err == nil
+	})
 }
 
-func detectAccel() (bool, string) {
-	switch runtime.GOOS {
+func accelFromDevices(goos, goarch string, exists func(string) bool) (bool, string) {
+	switch goos {
 	case "darwin":
-		if runtime.GOARCH == "arm64" {
+		if goarch == "arm64" {
 			return true, "CoreML"
 		}
 	case "linux":
-		if _, err := os.Stat("/dev/nvidia0"); err == nil {
+		if exists("nvidia0") || exists("nvidiactl") || exists("nvidia1") {
 			return true, "CUDA"
 		}
-		if _, err := os.Stat("/dev/kfd"); err == nil {
+		if exists("kfd") {
 			return true, "ROCm"
+		}
+		if exists("accel/accel0") || exists("dri/renderD128") {
+			return true, "OpenVINO"
 		}
 	}
 	return false, ""
@@ -474,5 +548,23 @@ var startPrefetch = func(cmd *exec.Cmd) error { return cmd.Start() }
 func SpawnPrefetch(exe, model string) error {
 	cmd := exec.Command(exe, "prefetch", "--model", model)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return startPrefetch(cmd)
+	var logFile *os.File
+	if err := validateModel(model); err == nil {
+		if cache, err := CacheDir(); err == nil {
+			dir := filepath.Join(cache, "models")
+			if os.MkdirAll(dir, 0o755) == nil {
+				f, err := os.OpenFile(filepath.Join(dir, model+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+				if err == nil {
+					logFile = f
+					cmd.Stdout = f
+					cmd.Stderr = f
+				}
+			}
+		}
+	}
+	err := startPrefetch(cmd)
+	if logFile != nil {
+		logFile.Close()
+	}
+	return err
 }

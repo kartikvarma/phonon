@@ -18,6 +18,18 @@ import (
 	"time"
 )
 
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "phonon-embed-test-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("PHONON_CONFIG_DIR", filepath.Join(dir, "config"))
+	os.Setenv("PHONON_CACHE_DIR", filepath.Join(dir, "cache"))
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func TestOfferTextAndChoose(t *testing.T) {
 	big := Hardware{RAMGB: 16, Accel: true, AccelName: "CoreML"}
 	offer := OfferText(big)
@@ -105,6 +117,12 @@ func TestPrefetchDigest(t *testing.T) {
 	}
 	if hits != 2 || !sawLock || !sawProgress {
 		t.Fatalf("hits %d lock %v progress %v", hits, sawLock, sawProgress)
+	}
+	if err := Prefetch(context.Background(), "gemma2", dir, arts, srv.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if hits != 2 {
+		t.Fatalf("cache hit downloaded, hits %d", hits)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "models", "gemma2.lock")); !os.IsNotExist(err) {
 		t.Fatalf("lock still present: %v", err)
@@ -220,8 +238,22 @@ func TestPrefetchSecondDoesNotDownload(t *testing.T) {
 	if err := Prefetch(context.Background(), "gemma2", dir, art, srv.Client()); err != nil {
 		t.Fatal(err)
 	}
+	if hits != before {
+		t.Fatalf("dead lock redownloaded, hits %d want %d", hits, before)
+	}
+
+	if err := os.Remove(filepath.Join(dir, "models", "gemma2", "tokenizer.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before = hits
+	if err := Prefetch(context.Background(), "gemma2", dir, art, srv.Client()); err != nil {
+		t.Fatal(err)
+	}
 	if hits != before+1 {
-		t.Fatalf("dead lock hits %d, want %d", hits, before+1)
+		t.Fatalf("empty lock hits %d, want %d", hits, before+1)
 	}
 }
 
@@ -279,9 +311,7 @@ func (c *checkReader) Read(p []byte) (int, error) {
 
 func TestConfigAndProbe(t *testing.T) {
 	root := t.TempDir()
-	old := configRoot
-	configRoot = root
-	t.Cleanup(func() { configRoot = old })
+	t.Setenv("PHONON_CONFIG_DIR", root)
 	t.Setenv("PHONON_MODEL", "")
 
 	if err := SaveConfig(Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
@@ -338,6 +368,9 @@ func TestSpawnPrefetchDetaches(t *testing.T) {
 	if got.SysProcAttr == nil || !got.SysProcAttr.Setsid {
 		t.Fatal("Setsid not set")
 	}
+	if got.Stdout == nil || got.Stderr == nil {
+		t.Fatal("prefetch log not attached")
+	}
 }
 
 func TestDownloadStatusNoHTTP(t *testing.T) {
@@ -356,8 +389,12 @@ func TestDownloadStatusNoHTTP(t *testing.T) {
 	}
 	lock := filepath.Join(models, "gemma2.lock")
 	prog := filepath.Join(models, "gemma2.progress")
-	if err := os.WriteFile(lock, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+	release, err := HoldLock(dir, "gemma2")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := HoldLock(dir, "gemma2"); err == nil {
+		t.Fatal("second hold acquired the lock")
 	}
 	if err := os.WriteFile(prog, []byte("40\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -367,13 +404,144 @@ func TestDownloadStatusNoHTTP(t *testing.T) {
 	if !active || !active2 || pct != 40 || pct2 != 40 || hits != 0 {
 		t.Fatalf("active %v %v pct %d %d hits %d", active, active2, pct, pct2, hits)
 	}
+	for _, model := range []string{".", "/", ".."} {
+		if a, p := DownloadStatus(dir, model); a || p != 0 {
+			t.Fatalf("model %q active %v pct %d", model, a, p)
+		}
+	}
+	release()
 
-	if err := os.WriteFile(lock, []byte("999999999"), 0o644); err != nil {
+	if err := os.WriteFile(lock, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	active, pct = DownloadStatus(dir, "gemma2")
 	if active || pct != 0 || hits != 0 {
-		t.Fatalf("dead pid active %v pct %d hits %d", active, pct, hits)
+		t.Fatalf("unlocked pid active %v pct %d hits %d", active, pct, hits)
+	}
+}
+
+func TestLockHeldAcrossProcesses(t *testing.T) {
+	dir := t.TempDir()
+	release, err := HoldLock(dir, "gemma2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLockHeldChild$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "PHONON_LOCK_CHILD=1", "PHONON_LOCK_DIR="+dir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("child %v\n%s", err, out)
+	}
+}
+
+func TestLockHeldChild(t *testing.T) {
+	if os.Getenv("PHONON_LOCK_CHILD") != "1" {
+		t.Skip()
+	}
+	_, err := HoldLock(os.Getenv("PHONON_LOCK_DIR"), "gemma2")
+	if err == nil {
+		t.Fatal("acquired held lock")
+	}
+}
+
+func TestPrefetchRejectsPathEscape(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("x")
+	sum := sha256.Sum256(payload)
+	called := false
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		called = true
+		return nil, errString("unexpected http")
+	})}
+	art := Artifact{Name: "tokenizer.json", URL: "http://prefetch.invalid/tok", SHA256: hex.EncodeToString(sum[:])}
+	if err := Prefetch(context.Background(), "../gemma2", dir, []Artifact{art}, client); err == nil || called {
+		t.Fatalf("model err %v called %v", err, called)
+	}
+	bad := art
+	bad.Name = "../tokenizer.json"
+	if err := Prefetch(context.Background(), "gemma2", dir, []Artifact{bad}, client); err == nil || called {
+		t.Fatalf("name err %v called %v", err, called)
+	}
+	for _, name := range []string{".", "/", ".."} {
+		if err := Prefetch(context.Background(), name, dir, []Artifact{art}, client); err == nil || called {
+			t.Fatalf("model %q err %v called %v", name, err, called)
+		}
+		dot := art
+		dot.Name = name
+		if err := Prefetch(context.Background(), "gemma2", dir, []Artifact{dot}, client); err == nil || called {
+			t.Fatalf("artifact %q err %v called %v", name, err, called)
+		}
+	}
+	outside := filepath.Join(filepath.Dir(dir), "tokenizer.json")
+	if _, err := os.Stat(outside); !os.IsNotExist(err) {
+		t.Fatalf("wrote %s: %v", outside, err)
+	}
+}
+
+func TestPrefetchClientHasTimeouts(t *testing.T) {
+	c := prefetchHTTPClient()
+	if c.Timeout <= 0 {
+		t.Fatal("no client timeout")
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr.ResponseHeaderTimeout <= 0 || tr.TLSHandshakeTimeout <= 0 {
+		t.Fatalf("transport %+v", c.Transport)
+	}
+}
+
+func TestArtifactsUnpinnedOnnxData(t *testing.T) {
+	if Pinned("gemma2") || Pinned("qwen3") || Pinned("none") || Pinned("") {
+		t.Fatal("empty pins reported ready")
+	}
+	arts := Artifacts("gemma2")
+	var names []string
+	for _, a := range arts {
+		names = append(names, a.Name)
+		if a.URL != "" || a.SHA256 != "" {
+			t.Fatalf("pin %q", a.Name)
+		}
+	}
+	if !strings.Contains(strings.Join(names, ","), "model.onnx_data") {
+		t.Fatalf("names %v", names)
+	}
+	if strings.Contains(strings.Join(names, ","), "model.onnx.data") {
+		t.Fatalf("old weights name in %v", names)
+	}
+}
+
+func TestAccelFromDevices(t *testing.T) {
+	has := func(names ...string) func(string) bool {
+		set := map[string]bool{}
+		for _, n := range names {
+			set[n] = true
+		}
+		return func(n string) bool { return set[n] }
+	}
+	cases := []struct {
+		goos, goarch, dev, want string
+		ok                      bool
+	}{
+		{"linux", "amd64", "nvidiactl", "CUDA", true},
+		{"linux", "amd64", "nvidia1", "CUDA", true},
+		{"linux", "amd64", "kfd", "ROCm", true},
+		{"linux", "amd64", "accel/accel0", "OpenVINO", true},
+		{"linux", "amd64", "dri/renderD128", "OpenVINO", true},
+		{"linux", "amd64", "", "", false},
+		{"darwin", "arm64", "", "CoreML", true},
+		{"darwin", "amd64", "nvidia0", "", false},
+	}
+	for _, tc := range cases {
+		var exists func(string) bool
+		if tc.dev == "" {
+			exists = has()
+		} else {
+			exists = has(tc.dev)
+		}
+		ok, name := accelFromDevices(tc.goos, tc.goarch, exists)
+		if ok != tc.ok || name != tc.want {
+			t.Fatalf("%s/%s %q = %v %q, want %v %q", tc.goos, tc.goarch, tc.dev, ok, name, tc.ok, tc.want)
+		}
 	}
 }
 
