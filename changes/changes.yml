@@ -1,6 +1,7 @@
+# changes.sh
 version: 1
 id: phonon
-title: Phonon
+title: "Phonon"
 kind: new-repo
 status: in_progress
 pr_policy: one_slice_one_pr
@@ -10,19 +11,19 @@ slices:
     interfaces: [Ignore, Index, Store, Fuzzy, Daemon, QueryFind, QueryStatus]
     tasks:
       - id: t1
-        title: Ignore rules and file-list walk
+        title: "Ignore rules and file-list walk"
         status: done
         path: changes/phonon/t1-ignore-walk.md
       - id: t2
-        title: File records and the file snapshot
+        title: "File records and the file snapshot"
         status: done
         path: changes/phonon/t2-file-store.md
       - id: t3
-        title: Fuzzy path ranking
+        title: "Fuzzy path ranking"
         status: done
         path: changes/phonon/t3-fuzzy.md
       - id: t4
-        title: Daemon, status, and find
+        title: "Daemon, status, and find"
         status: done
         path: changes/phonon/t4-daemon-find.md
   - id: search
@@ -30,11 +31,11 @@ slices:
     interfaces: [TrigramIndex, Searcher, QuerySearch]
     tasks:
       - id: t5
-        title: Trigram postings
+        title: "Trigram postings"
         status: done
         path: changes/phonon/t5-trigrams.md
       - id: t6
-        title: Confirm, snippets, and search
+        title: "Confirm, snippets, and search"
         status: done
         path: changes/phonon/t6-search.md
   - id: symbols
@@ -42,15 +43,15 @@ slices:
     interfaces: [GrammarCache, Extractor, Resolver, QueryDefine, QueryCallers, QueryMap]
     tasks:
       - id: t7
-        title: Regex outline and symbol records
+        title: "Regex outline and symbol records"
         status: done
         path: changes/phonon/t7-regex-outline.md
       - id: t8
-        title: Grammar cache and tree-sitter extraction
+        title: "Grammar cache and tree-sitter extraction"
         status: done
         path: changes/phonon/t8-grammars.md
       - id: t9
-        title: Define, callers, and map
+        title: "Define, callers, and map"
         status: done
         path: changes/phonon/t9-define-callers-map.md
   - id: mcp
@@ -58,7 +59,7 @@ slices:
     interfaces: [MCPServer]
     tasks:
       - id: t10
-        title: Stdio MCP with TOON tool results
+        title: "Stdio MCP with TOON tool results"
         status: done
         path: changes/phonon/t10-mcp.md
   - id: agent-install
@@ -66,7 +67,7 @@ slices:
     interfaces: [AgentSkill, AgentMCP]
     tasks:
       - id: t11
-        title: Agent skill and MCP install
+        title: "Agent skill and MCP install"
         status: done
         path: changes/phonon/t11-agent-install.md
   - id: fast-index
@@ -74,19 +75,19 @@ slices:
     interfaces: [TrigramIndex, Index, Store, Searcher, QueryMap]
     tasks:
       - id: t12
-        title: Flat trigram extraction and single-pass posting swap
+        title: "Flat trigram extraction and single-pass posting swap"
         status: done
         path: changes/phonon/t12-flat-trigrams-and-swap.md
       - id: t13
-        title: Single-read parallel build and mtime fast-skip guard
+        title: "Single-read parallel build and mtime fast-skip guard"
         status: done
         path: changes/phonon/t13-single-read-parallel-build.md
       - id: t14
-        title: Worker buffer reuse, zero-alloc fast reject, and CGo parser pooling
+        title: "Worker buffer reuse, zero-alloc fast reject, and CGo parser pooling"
         status: done
         path: changes/phonon/t14-worker-buffers-and-pooling.md
       - id: t15
-        title: Map file and line fields
+        title: "Map file and line fields"
         status: done
         path: changes/phonon/t15-map-fields.md
   - id: mmap-store
@@ -94,57 +95,58 @@ slices:
     interfaces: [Store, MmapBase, Bitset]
     tasks:
       - id: t16
-        title: Flat binary snapshot codec v2 and unix.Mmap zero-copy postings
+        title: "Flat binary snapshot codec v2 and unix.Mmap zero-copy postings"
         status: done
         path: changes/phonon/t16-binary-snapshot-mmap.md
       - id: t17
-        title: LSM dirty overlay for O(1) incremental watch swaps
+        title: "LSM dirty overlay for O(1) incremental watch swaps"
         status: done
         path: changes/phonon/t17-lsm-dirty-overlay.md
   - id: rebrand
     status: done
     interfaces: [CLI, Daemon, Store, GrammarCache, MCPServer, AgentSkill, AgentMCP]
+    tasks: []
   - id: tokens-bpe
     status: done
     interfaces: [Tokenizer, Packer, TokenExporter, QueryPack, QueryTokens]
     tasks:
       - id: t18
-        title: Native BPE tokenizer and exact map budgets
+        title: "Native BPE tokenizer and exact map budgets"
         status: done
         path: changes/phonon/t18-bpe-tokenizer-and-map.md
       - id: t19
-        title: 3-tier AST-pruned Packer and phonon pack CLI
+        title: "3-tier AST-pruned Packer and phonon pack CLI"
         status: done
         path: changes/phonon/t19-packer-and-pack-cli.md
       - id: t20
-        title: Deterministic TokenExporter and phonon tokens --format ids
+        title: "Deterministic TokenExporter and phonon tokens --format ids"
         status: done
         path: changes/phonon/t20-tokens-export-ids.md
   - id: embed-runtime
-    status: review
+    status: done
     interfaces: [ModelSpec, Backend, DeviceInfo, Setup, Prefetch]
     tasks:
       - id: t21
-        title: ModelSpec registry and pooling
+        title: "ModelSpec registry and pooling"
         status: done
         path: changes/phonon/t21-model-spec.md
       - id: t22
-        title: ONNX Runtime backend
+        title: "ONNX Runtime backend"
         status: done
         path: changes/phonon/t22-onnx-backend.md
       - id: t23
-        title: setup and prefetch
+        title: "setup and prefetch"
         status: done
         path: changes/phonon/t23-setup-prefetch.md
   - id: vector-store
-    status: pending
+    status: proposed
     interfaces: [Chunker, VectorStore]
     tasks: []
   - id: hybrid-pack
-    status: pending
+    status: proposed
     interfaces: [HybridRanker, QueryPack, QuerySearch, MCPServer]
     tasks: []
   - id: latent-export
-    status: pending
+    status: proposed
     interfaces: [TokenExporter, QueryTokens]
     tasks: []

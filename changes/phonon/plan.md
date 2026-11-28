@@ -2,10 +2,10 @@
 
 - **id:** phonon
 - **pr_policy:** one_slice_one_pr
-- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. Slice 10 is developed on `embed-runtime`, cut from `dev`.
+- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. The next slice is `vector-store`, cut from `dev`.
 - **design:** [docs/design.md](../../docs/design.md)
 
-The find, search, symbols, mcp, agent-install, fast-index, mmap-store, rebrand, and tokens-bpe slices are merged into `dev`.
+The find, search, symbols, mcp, agent-install, fast-index, mmap-store, rebrand, tokens-bpe, and embed-runtime slices are merged into `dev`. embed-runtime landed in pull request #15.
 
 A slice is demonstrable from the CLI before the next slice exists. Commits inside a slice stay around five or six files. Tests are `go test ./...`. Tree-sitter tests that would download a grammar must use a fake downloader. `go test -tags notreesitter ./...` stays on the regex outline and does not open the network.
 
@@ -107,7 +107,7 @@ Implement `internal/tokens` with native BPE tokenization (`o200k_base`, `cl100k_
 
 ## embed-runtime
 
-Branch `embed-runtime` off `dev`. One pull request into `dev`. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "Model profiles", "Hardware runtime", and "Install setup & background prefetch". Chunking, `vectors.bin`, the `embedding` indexer phase, hybrid rank, and `tokens --format vec` are later slices. This slice does not call the network in tests.
+Merged into `dev` in pull request #15. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "Model profiles", "Hardware runtime", and "Install setup & background prefetch". Chunking, `vectors.bin`, the `embedding` indexer phase, hybrid rank, and `tokens --format vec` are later slices. This slice does not call the network in tests.
 
 Goal: a machine can select `gemma2`, `qwen3`, or `none`, dlopen ONNX Runtime with `purego` when the cache has the shared library, and download pinned artifacts after install without blocking the shell. This slice closes the library handle after `Dlopen` and does not create an ORT session or run a graph. Lexical and symbol commands keep working when the runtime or the model is missing, and when the binary is built with `-tags noembed`. `phonon setup` writes the config and spawns `phonon prefetch` only after every artifact URL and SHA-256 digest is pinned.
 
@@ -136,7 +136,9 @@ Verify each task with `go test -tags notreesitter ./internal/embed`. t22 also ru
 
 ## vector-store
 
-Add AST symbol chunking, content-addressed `vectors.bin` (`PHNVEC\x00\x01`) mmap store with binary/int8/fp16 payloads, model-switch invalidation, and the non-blocking `embedding` indexer phase.
+Next slice. Tasks are not written yet. Cut the branch from `dev`. One pull request into `dev`. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "AST chunking & vectors.bin" and "Indexing phase & hybrid retrieval".
+
+Add AST symbol chunking, content-addressed `vectors.bin` (`PHNVEC\x00\x01`) mmap store with binary/int8/fp16 payloads, model-switch invalidation, and the non-blocking `embedding` indexer phase. Tests call `FakeBackend`. `OpenBackend` still returns `session unavailable` after `Dlopen`, and artifact URL and SHA-256 pins are empty. This slice does not add an ORT session or invent those pins.
 
 ## hybrid-pack
 
