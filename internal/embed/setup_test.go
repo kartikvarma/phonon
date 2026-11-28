@@ -298,15 +298,23 @@ func TestConfigAndProbe(t *testing.T) {
 	}
 
 	mem := filepath.Join(t.TempDir(), "meminfo")
-	if err := os.WriteFile(mem, []byte("MemTotal:       16777216 kB\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	oldMem := meminfoPath
 	meminfoPath = mem
 	t.Cleanup(func() { meminfoPath = oldMem })
-	h := Probe()
-	if h.RAMGB != 16 {
-		t.Fatalf("ram %d", h.RAMGB)
+	for _, tc := range []struct {
+		kb   string
+		want int
+	}{
+		{"16384000", 16},
+		{"8388608", 8},
+	} {
+		body := "MemTotal:       " + tc.kb + " kB\n"
+		if err := os.WriteFile(mem, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if h := Probe(); h.RAMGB != tc.want {
+			t.Fatalf("MemTotal %s kB = %d GiB, want %d", tc.kb, h.RAMGB, tc.want)
+		}
 	}
 }
 

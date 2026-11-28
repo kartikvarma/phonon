@@ -433,7 +433,8 @@ func readMeminfoGB(path string) (int, bool) {
 		if err != nil {
 			return 0, false
 		}
-		return int(kb / (1024 * 1024)), true
+		const kibPerGiB = 1024 * 1024
+		return int((kb + kibPerGiB/2) / kibPerGiB), true
 	}
 	return 0, false
 }
