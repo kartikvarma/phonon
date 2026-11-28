@@ -2,15 +2,15 @@
 
 - **id:** t25
 - **slice:** vector-store
-- **status:** pending
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] `Save` writes `vectors.bin` to a temp file in the same directory and renames it into place.
-- [ ] `Load` maps the file read-only with `unix.Mmap` and returns `false` when the magic, version, `totalSize`, `modelIDHash`, or `dims` disagree with the caller. A model switch from `gemma2` to `qwen3` discards the file.
-- [ ] `Save` then `Load` round-trips every record. `Lookup(hash)` returns the fp16-decoded vector within `1e-3` of the input.
-- [ ] `Swap` returns a new `Set` that replaces every chunk of the named files and drops deleted files. The receiver is unchanged.
-- [ ] Each chunk stores a 1-bit sign sketch (`dims/8` bytes), int8 values with a `float32` scale, and fp16 values.
+- [x] `Save` writes `vectors.bin` to a temp file in the same directory and renames it into place.
+- [x] `Load` maps the file read-only with `unix.Mmap` and returns `false` when the magic, version, `totalSize`, `modelIDHash`, or `dims` disagree with the caller. A model switch from `gemma2` to `qwen3` discards the file.
+- [x] `Save` then `Load` round-trips every record. `Lookup(hash)` returns the fp16-decoded vector within `1e-3` of the input.
+- [x] `Swap` returns a new `Set` that replaces every chunk of the named files and drops deleted files. The receiver is unchanged.
+- [x] Each chunk stores a 1-bit sign sketch (`dims/8` bytes), int8 values with a `float32` scale, and fp16 values.
 
 ## Interfaces this task owns
 
