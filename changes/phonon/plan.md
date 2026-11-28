@@ -24,8 +24,9 @@ A slice is demonstrable from the CLI before the next slice exists. Commits insid
 | 9 | tokens-bpe | into `dev` | native BPE tokenizer, exact `map` budgets, `phonon pack` (3-tier TOON), `phonon tokens --format ids` | rebrand |
 | 10 | embed-runtime | into `dev` | `purego` ONNX Runtime loader (CPU/GPU/NPU), `ModelSpec` (`gemma2` default + `qwen3`), `phonon setup`, detached `phonon prefetch` | rebrand |
 | 11 | vector-store | into `dev` | AST chunker, `vectors.bin` mmap arena, non-blocking `embedding` phase, incremental chunk hashing | embed-runtime |
-| 12 | hybrid-pack | into `dev` | RRF vector + trigram + PageRank fusion in `phonon pack`, `search --semantic`, MCP `pack_context` | tokens-bpe, vector-store |
-| 13 | latent-export | into `dev` | `phonon tokens --format vec` FP16/INT8 soft-token tensor export (inline or shared mmap) | vector-store |
+| 12 | ort-session | into `dev` | ORT session, model tokenization, and `Run` behind `OpenBackend`, pinned artifact digests; real vectors in `vectors.bin` | embed-runtime, vector-store |
+| 13 | hybrid-pack | into `dev` | RRF vector + trigram + PageRank fusion in `phonon pack`, `search --semantic`, MCP `pack_context`, `VectorStore.Search` | tokens-bpe, vector-store |
+| 14 | latent-export | into `dev` | `phonon tokens --format vec` FP16/INT8 soft-token tensor export (inline or shared mmap) | vector-store |
 
 Search does not wait on symbols. The `def` column in search results becomes meaningful in the symbols slice. The on-disk snapshot grows with each slice: file records, then trigram postings, then symbols and edges.
 
@@ -136,9 +137,31 @@ Verify each task with `go test -tags notreesitter ./internal/embed`. t22 also ru
 
 ## vector-store
 
-Next slice. Tasks are not written yet. Cut the branch from `dev`. One pull request into `dev`. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "AST chunking & vectors.bin" and "Indexing phase & hybrid retrieval".
+Branch `vector-store` off `dev`. One pull request into `dev`. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "AST chunking & vectors.bin" and "Indexing phase & hybrid retrieval".
 
-Add AST symbol chunking, content-addressed `vectors.bin` (`PHNVEC\x00\x01`) mmap store with binary/int8/fp16 payloads, model-switch invalidation, and the non-blocking `embedding` indexer phase. Tests call `FakeBackend`. `OpenBackend` still returns `session unavailable` after `Dlopen`, and artifact URL and SHA-256 pins are empty. This slice does not add an ORT session or invent those pins.
+Add AST symbol chunking, content-addressed `vectors.bin` (`PHNVEC\x00\x01`) mmap store with binary/int8/fp16 payloads, model-switch invalidation, and the non-blocking `embedding` indexer phase. Tests call `FakeBackend`. `OpenBackend` still returns `session unavailable` after `Dlopen`, and artifact URL and SHA-256 pins are empty. This slice does not add an ORT session or invent those pins, so a real machine reports `Embeddings unavailable; using lexical and symbol index.` until `ort-session` lands.
+
+| Task | Owns | File |
+|---|---|---|
+| t24 | `Chunker` — symbol chunks, line windows, `chunkHash` | [t24-chunker.md](t24-chunker.md) |
+| t25 | `VectorStore` — `vectors.bin` codec, `unix.Mmap` load, `Lookup`, `Swap` | [t25-vectors-bin.md](t25-vectors-bin.md) |
+| t26 | `embedding` daemon phase, chunk reuse, status fields | [t26-embedding-phase.md](t26-embedding-phase.md) |
+
+Files this slice adds or edits:
+
+| Path | Responsibility |
+|---|---|
+| `internal/vectors/chunk.go` | `Chunks` over one file's symbols and bytes |
+| `internal/vectors/vectors.go` | `Set`, `Load`, `Save`, `Lookup`, `Swap`, fp16 and int8 encoding |
+| `internal/daemon/daemon.go` | Backend open, embedding pass, 750 ms watch coalescing, status |
+
+`VectorStore.Search` moves to `hybrid-pack`, the first slice that reads vectors at query time. Oversized symbols split along line windows, not child AST blocks, because the symbol table does not record child blocks.
+
+Verify t24 and t25 with `go test -tags notreesitter ./internal/vectors`. t26 runs `go test -tags notreesitter ./internal/daemon` and `go test -tags noembed ./...`. No task downloads a model.
+
+## ort-session
+
+Create the ONNX Runtime session through the `OrtApi` function table with `purego`, encode inputs with the model `tokenizer.json`, run the graph, and pool with `ModelSpec.Pool`. Pin artifact URLs and SHA-256 digests so `phonon setup` starts `phonon prefetch`. Tasks are not written yet.
 
 ## hybrid-pack
 

@@ -139,8 +139,24 @@ slices:
         status: done
         path: changes/phonon/t23-setup-prefetch.md
   - id: vector-store
+    status: in_progress
+    interfaces: [Chunker, VectorStore, Daemon, QueryStatus]
+    tasks:
+      - id: t24
+        title: "AST chunker and chunk hashes"
+        status: pending
+        path: changes/phonon/t24-chunker.md
+      - id: t25
+        title: "vectors.bin codec and mmap VectorStore"
+        status: pending
+        path: changes/phonon/t25-vectors-bin.md
+      - id: t26
+        title: "Non-blocking embedding phase"
+        status: pending
+        path: changes/phonon/t26-embedding-phase.md
+  - id: ort-session
     status: proposed
-    interfaces: [Chunker, VectorStore]
+    interfaces: [Backend]
     tasks: []
   - id: hybrid-pack
     status: proposed
