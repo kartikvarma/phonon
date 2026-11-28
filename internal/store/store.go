@@ -407,27 +407,22 @@ func (s *Store) Load(dir string) bool {
 	return true
 }
 
-// Save writes the snapshot to a temporary directory and renames it into dir.
+// Save writes the snapshot payload and manifest to a temporary directory inside dir
+// and renames them into place so sibling files like vectors.bin are preserved.
 func (s *Store) Save(dir string) error {
 	s.mu.RLock()
 	view := s.snap
 	savedGen := s.gen
 	s.mu.RUnlock()
 
-	parent := filepath.Dir(dir)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.MkdirTemp(parent, ".snapshot-tmp-")
+	tmp, err := os.MkdirTemp(dir, ".snapshot-tmp-")
 	if err != nil {
 		return err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			os.RemoveAll(tmp)
-		}
-	}()
+	defer os.RemoveAll(tmp)
 	payloadPath := filepath.Join(tmp, payloadName)
 	sum, err := writeBinaryPayload(payloadPath, view)
 	if err != nil {
@@ -436,25 +431,10 @@ func (s *Store) Save(dir string) error {
 	if err := writeManifest(tmp, diskManifest{Version: snapshotVersion, PayloadSHA256: sum[:], Phase: view.Phase}); err != nil {
 		return err
 	}
-	bak := dir + ".bak"
-	if err := os.RemoveAll(bak); err != nil {
+	if err := os.Rename(payloadPath, filepath.Join(dir, payloadName)); err != nil {
 		return err
 	}
-	if _, err := os.Stat(dir); err == nil {
-		if err := os.Rename(dir, bak); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if err := os.Rename(tmp, dir); err != nil {
-		if _, statErr := os.Stat(bak); statErr == nil {
-			os.Rename(bak, dir)
-		}
-		return err
-	}
-	committed = true
-	if err := os.RemoveAll(bak); err != nil {
+	if err := os.Rename(filepath.Join(tmp, manifestName), filepath.Join(dir, manifestName)); err != nil {
 		return err
 	}
 	if (view.base != nil && len(view.Postings) == 0) || view.TrigramCount() > materializeTrigramLimit {

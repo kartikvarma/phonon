@@ -400,6 +400,30 @@ func TestMmapRejectsCorruptBinaryHeader(t *testing.T) {
 	}
 }
 
+func TestSavePreservesSiblingFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "snapshot")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vecPath := filepath.Join(dir, "vectors.bin")
+	want := []byte("PHNVEC\x00\x01sibling-payload")
+	if err := os.WriteFile(vecPath, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	s.PublishFiles([]Input{{Path: "a.go", Size: 5, Hash: bytes.Repeat([]byte{7}, 32)}})
+	if err := s.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(vecPath)
+	if err != nil {
+		t.Fatalf("vectors.bin missing after Store.Save: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("vectors.bin modified: got %q want %q", got, want)
+	}
+}
+
 func BenchmarkIncrementalWatchSwap(b *testing.B) {
 	const numFiles = 50000
 	inputs := make([]Input, numFiles)

@@ -139,7 +139,7 @@ slices:
         status: done
         path: changes/phonon/t23-setup-prefetch.md
   - id: vector-store
-    status: in_progress
+    status: review
     interfaces: [Chunker, VectorStore, Daemon, QueryStatus]
     tasks:
       - id: t24
@@ -152,7 +152,7 @@ slices:
         path: changes/phonon/t25-vectors-bin.md
       - id: t26
         title: "Non-blocking embedding phase"
-        status: pending
+        status: done
         path: changes/phonon/t26-embedding-phase.md
   - id: ort-session
     status: proposed

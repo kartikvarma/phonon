@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"phonon/internal/store"
 	"phonon/internal/symbols"
 	"phonon/internal/tokens"
+	"phonon/internal/vectors"
 )
 
 func TestMain(m *testing.M) {
@@ -744,6 +746,250 @@ func mustDaemon(t *testing.T, root string) *Daemon {
 	}
 	t.Cleanup(func() { d.bg.Wait() })
 	return d
+}
+
+// countingBackend records every input and can hold Embed until release is closed.
+type countingBackend struct {
+	embed.Backend
+	mu       sync.Mutex
+	inputs   []string
+	maxBatch int
+	release  chan struct{}
+}
+
+func (b *countingBackend) Embed(ctx context.Context, in []string) ([][]float32, error) {
+	if b.release != nil {
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	b.mu.Lock()
+	b.inputs = append(b.inputs, in...)
+	if len(in) > b.maxBatch {
+		b.maxBatch = len(in)
+	}
+	b.mu.Unlock()
+	return b.Backend.Embed(ctx, in)
+}
+
+func (b *countingBackend) take() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := b.inputs
+	b.inputs = nil
+	return out
+}
+
+func embedDaemon(t *testing.T, root string, fake *countingBackend) *Daemon {
+	t.Helper()
+	d := mustDaemon(t, root)
+	d.embedQuiet = 20 * time.Millisecond
+	d.openBackend = func(spec embed.ModelSpec) (embed.Backend, error) {
+		inner, err := embed.NewFakeBackend(spec)
+		fake.Backend = inner
+		return fake, err
+	}
+	return d
+}
+
+func TestEmbeddingPhase(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		t.Skip("noembed build")
+	}
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "")
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a.go", "package a\n\nfunc Alpha() int {\n\treturn 1\n}\n")
+	write("b.go", "package a\n\nfunc Beta() int {\n\treturn 2\n}\n")
+
+	// While the backend is held, status reports the embedding phase and symbol queries answer.
+	fake := &countingBackend{release: make(chan struct{})}
+	d := embedDaemon(t, root, fake)
+	built := make(chan error, 1)
+	go func() { built <- d.Build(t.Context()) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := d.Handle(t.Context(), query.Request{Op: "status"})
+		if st.Status.Phase == "embedding" {
+			if !strings.HasPrefix(st.Status.Message, "Symbols ready. Embeddings 0/") {
+				t.Fatalf("message %q", st.Status.Message)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("never saw embedding phase: %+v", st.Status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if def := d.Handle(t.Context(), query.Request{Op: "define", Query: "Alpha", Limit: 10}); !def.OK || len(def.Symbols) == 0 {
+		t.Fatalf("define during embedding %+v", def)
+	}
+	close(fake.release)
+	if err := <-built; err != nil {
+		t.Fatal(err)
+	}
+	st := d.Handle(t.Context(), query.Request{Op: "status"})
+	if st.Status.Phase != "ready" || st.Status.Message != "Index ready." || st.Status.FilesEmbedded != 2 || st.Status.ChunksEmbedded < 2 {
+		t.Fatalf("after pass %+v", st.Status)
+	}
+	raw, err := json.Marshal(st.Status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"filesEmbedded"`, `"chunksEmbedded"`} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Fatalf("missing %s in %s", want, raw)
+		}
+	}
+	if first := fake.take(); len(first) != st.Status.ChunksEmbedded {
+		t.Fatalf("embedded %d inputs for %d chunks", len(first), st.Status.ChunksEmbedded)
+	}
+	vecPath := filepath.Join(root, ".phonon", "snapshot", "vectors.bin")
+	if _, err := os.Stat(vecPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Editing a.go re-embeds only a.go after the quiet window.
+	write("a.go", "package a\n\nfunc Alpha() int {\n\treturn 3\n}\n")
+	d.applyPath(filepath.Join(root, "a.go"))
+	var again []string
+	for deadline := time.Now().Add(5 * time.Second); len(again) == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		again = fake.take()
+	}
+	if len(again) == 0 {
+		t.Fatal("edit was not re-embedded")
+	}
+	for _, in := range again {
+		if !strings.Contains(in, "a.go") || strings.Contains(in, "b.go") {
+			t.Fatalf("re-embedded %q", in)
+		}
+	}
+
+	// A restarted daemon reuses every chunk from vectors.bin.
+	waitIdle(t, d)
+	if vset, ok := vectors.Load(vecPath, "gemma2", 256); !ok || vset.Len() != 2 {
+		t.Fatalf("before restart vectors.Load ok=%v set=%v", ok, vset)
+	}
+	fake2 := &countingBackend{}
+	d2 := embedDaemon(t, root, fake2)
+	if err := d2.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake2.take(); len(got) != 0 {
+		logRaw, _ := os.ReadFile(filepath.Join(root, ".phonon", "daemon.log"))
+		t.Fatalf("restart re-embedded %d chunks (%q)\nlog:\n%s", len(got), got, logRaw)
+	}
+	if st := d2.Handle(t.Context(), query.Request{Op: "status"}); st.Status.FilesEmbedded != 2 {
+		t.Fatalf("restart %+v", st.Status)
+	}
+
+	// Deleting b.go drops it from vectors.bin after the quiet window.
+	if err := os.Remove(filepath.Join(root, "b.go")); err != nil {
+		t.Fatal(err)
+	}
+	d2.applyPath(filepath.Join(root, "b.go"))
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if st := d2.Handle(t.Context(), query.Request{Op: "status"}); st.Status.FilesEmbedded == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("deleted file did not leave vectors")
+		}
+	}
+	waitIdle(t, d2)
+	reloaded, ok := vectors.Load(vecPath, "gemma2", 256)
+	if !ok || reloaded.Files() != 1 {
+		t.Fatalf("reloaded ok=%v files=%d", ok, func() int {
+			if reloaded == nil {
+				return -1
+			}
+			return reloaded.Files()
+		}())
+	}
+}
+
+func TestEmbeddingBatchSize(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		t.Skip("noembed build")
+	}
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "")
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	var b strings.Builder
+	b.WriteString("package a\n\n")
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&b, "func Fn%d() int {\n", i)
+		for j := 0; j < 110; j++ {
+			fmt.Fprintf(&b, "\t// line %d\n", j)
+		}
+		fmt.Fprintf(&b, "\treturn %d\n}\n\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(root, "many.go"), []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := &countingBackend{}
+	d := embedDaemon(t, root, fake)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if st := d.Handle(t.Context(), query.Request{Op: "status"}); st.Status.ChunksEmbedded <= embedBatchSize {
+		t.Fatalf("expected > %d chunks, got %+v", embedBatchSize, st.Status)
+	}
+	fake.mu.Lock()
+	maxBatch := fake.maxBatch
+	fake.mu.Unlock()
+	if maxBatch != embedBatchSize {
+		t.Fatalf("maxBatch = %d, want %d", maxBatch, embedBatchSize)
+	}
+}
+
+func waitIdle(t *testing.T, d *Daemon) {
+	t.Helper()
+	d.embedRun.Lock()
+	d.embedRun.Unlock()
+}
+
+func TestEmbeddingUnavailable(t *testing.T) {
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "")
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\nfunc A() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	st := d.Handle(t.Context(), query.Request{Op: "status"})
+	want := "Index ready. Embeddings unavailable; using lexical and symbol index."
+	if !embed.EmbeddingsEnabled() {
+		want = "Index ready."
+	}
+	if st.Status.Phase != "ready" || st.Status.Message != want {
+		t.Fatalf("%+v", st.Status)
+	}
 }
 
 func TestDaemonLogAndTelemetry(t *testing.T) {
