@@ -86,6 +86,11 @@ type Status struct {
 	SymbolMs       int64  `json:"symbolMs,omitempty"`
 	SaveMs         int64  `json:"saveMs,omitempty"`
 	IndexBytes     int64  `json:"indexBytes,omitempty"`
+	FilesEmbedded  int    `json:"filesEmbedded,omitempty"`
+	ChunksEmbedded int    `json:"chunksEmbedded,omitempty"`
+	EmbedMs        int64  `json:"embedMs,omitempty"`
+	Accelerator    string `json:"accelerator,omitempty"`
+	Model          string `json:"model,omitempty"`
 }
 
 // Error is a failed operation.

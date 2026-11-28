@@ -18,6 +18,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"golang.org/x/sys/unix"
 
+	"phonon/internal/embed"
 	"phonon/internal/fuzzy"
 	"phonon/internal/grammar"
 	"phonon/internal/index"
@@ -62,6 +63,14 @@ type Daemon struct {
 	indexBytes int64
 	logMu      sync.Mutex
 	logPath    string
+
+	embedMu    sync.Mutex
+	embedPath  string
+	embedMod   time.Time
+	embedSize  int64
+	embedEnv   string
+	embedCfg   embed.Config
+	embedCfgOK bool
 }
 
 // New returns a daemon for root. Root must be a directory.
@@ -506,6 +515,72 @@ func (d *Daemon) waitReady(ctx context.Context) error {
 	}
 }
 
+func (d *Daemon) embeddingStatus() (model, accel, suffix string) {
+	if !embed.EmbeddingsEnabled() {
+		return "", "", ""
+	}
+	cfg, ok := d.cachedEmbedConfig()
+	if !ok {
+		return "", "", ""
+	}
+	spec, err := embed.Lookup(cfg.Model)
+	if err != nil || spec.ID == "none" || spec.Pooling == "" {
+		return "", "", ""
+	}
+	dir, err := embed.CacheDir()
+	if err != nil {
+		return spec.ID, cfg.Accelerator, ""
+	}
+	lock := filepath.Join(dir, "models", spec.ID+".lock")
+	if _, err := os.Stat(lock); err != nil {
+		return spec.ID, cfg.Accelerator, ""
+	}
+	if active, pct := embed.DownloadStatus(dir, spec.ID); active {
+		suffix = fmt.Sprintf(" Downloading %s (%d%%).", spec.ID, pct)
+	}
+	return spec.ID, cfg.Accelerator, suffix
+}
+
+func (d *Daemon) cachedEmbedConfig() (embed.Config, bool) {
+	path, err := embed.ConfigPath()
+	if err != nil {
+		return embed.Config{}, false
+	}
+	envModel := os.Getenv("PHONON_MODEL")
+	st, statErr := os.Stat(path)
+	if statErr != nil {
+		d.embedMu.Lock()
+		d.embedCfgOK = false
+		d.embedMu.Unlock()
+		cfg, loadErr := embed.LoadConfig()
+		if loadErr != nil {
+			return embed.Config{}, false
+		}
+		return cfg, true
+	}
+	d.embedMu.Lock()
+	if d.embedCfgOK && d.embedPath == path && d.embedMod.Equal(st.ModTime()) && d.embedSize == st.Size() && d.embedEnv == envModel {
+		cfg := d.embedCfg
+		d.embedMu.Unlock()
+		return cfg, true
+	}
+	d.embedMu.Unlock()
+	cfg, loadErr := embed.LoadConfig()
+	d.embedMu.Lock()
+	defer d.embedMu.Unlock()
+	if loadErr != nil {
+		d.embedCfgOK = false
+		return embed.Config{}, false
+	}
+	d.embedPath = path
+	d.embedMod = st.ModTime()
+	d.embedSize = st.Size()
+	d.embedEnv = envModel
+	d.embedCfg = cfg
+	d.embedCfgOK = true
+	return cfg, true
+}
+
 func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 	view := d.store.View()
 	d.mu.Lock()
@@ -537,12 +612,15 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 	if !indexPartial {
 		partial = false
 	}
+	msg := message(phase, indexed, listed, symbolled, toSymbol, downloading, unavailable)
+	model, accel, suffix := d.embeddingStatus()
+	msg += suffix
 	return query.Response{
 		OK:      true,
 		Partial: partial,
 		Status: query.Status{
 			Phase:          phase,
-			Message:        message(phase, indexed, listed, symbolled, toSymbol, downloading, unavailable),
+			Message:        msg,
 			FilesListed:    listed,
 			FilesIndexed:   indexed,
 			FilesSymbolled: symbolled,
@@ -555,6 +633,8 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 			SymbolMs:       symbolMs,
 			SaveMs:         saveMs,
 			IndexBytes:     indexBytes,
+			Accelerator:    accel,
+			Model:          model,
 		},
 	}
 }

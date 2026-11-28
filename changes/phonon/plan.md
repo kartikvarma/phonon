@@ -2,10 +2,10 @@
 
 - **id:** phonon
 - **pr_policy:** one_slice_one_pr
-- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`.
+- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. Slice 10 is developed on `embed-runtime`, cut from `dev`.
 - **design:** [docs/design.md](../../docs/design.md)
 
-The find, search, symbols, mcp, agent-install, fast-index, mmap-store, and rebrand slices are merged into `dev`.
+The find, search, symbols, mcp, agent-install, fast-index, mmap-store, rebrand, and tokens-bpe slices are merged into `dev`.
 
 A slice is demonstrable from the CLI before the next slice exists. Commits inside a slice stay around five or six files. Tests are `go test ./...`. Tree-sitter tests that would download a grammar must use a fake downloader. `go test -tags notreesitter ./...` stays on the regex outline and does not open the network.
 
@@ -107,7 +107,32 @@ Implement `internal/tokens` with native BPE tokenization (`o200k_base`, `cl100k_
 
 ## embed-runtime
 
-Implement `internal/embed` with `purego` dynamic ONNX Runtime loading across CPU/GPU/NPU (CoreML, CUDA, ROCm, OpenVINO, CPU), `ModelSpec` registry (`gemma2` default, hardware-gated `qwen3`, `none`), `phonon setup` hardware probe + config persistence, detached post-install `phonon prefetch` with SHA-256 verification, and `-tags noembed`.
+Branch `embed-runtime` off `dev`. One pull request into `dev`. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "Model profiles", "Hardware runtime", and "Install setup & background prefetch". Chunking, `vectors.bin`, the `embedding` indexer phase, hybrid rank, and `tokens --format vec` are later slices. This slice does not call the network in tests.
+
+Goal: a machine can select `gemma2`, `qwen3`, or `none`, dlopen ONNX Runtime with `purego` when the cache has the shared library, and download pinned artifacts after install without blocking the shell. This slice closes the library handle after `Dlopen` and does not create an ORT session or run a graph. Lexical and symbol commands keep working when the runtime or the model is missing, and when the binary is built with `-tags noembed`. `phonon setup` writes the config and spawns `phonon prefetch` only after every artifact URL and SHA-256 digest is pinned.
+
+| Task | Owns | File |
+|---|---|---|
+| t21 | `ModelSpec` registry, pooling, hardware gate | [t21-model-spec.md](t21-model-spec.md) |
+| t22 | `purego` ONNX `Backend`, `DeviceInfo`, `-tags noembed` | [t22-onnx-backend.md](t22-onnx-backend.md) |
+| t23 | `phonon setup`, `phonon prefetch`, install hook | [t23-setup-prefetch.md](t23-setup-prefetch.md) |
+
+Files this slice adds or edits:
+
+| Path | Responsibility |
+|---|---|
+| `internal/embed/spec.go` | Profile registry, query and document text, pooling, quantization check, `Allowed` |
+| `internal/embed/backend.go` | `Backend`, `DeviceInfo`, `FakeBackend` |
+| `internal/embed/ort.go` | `//go:build !noembed` dynamic loader |
+| `internal/embed/ort_off.go` | `//go:build noembed` loader stub |
+| `internal/embed/setup.go` | Hardware probe, `config.json`, lock, progress, prefetch |
+| `internal/embed/artifacts.go` | Pinned runtime and model file table used by prefetch |
+| `internal/cli/cli.go` | `setup` and `prefetch` commands |
+| `internal/query/query.go` | Optional status fields, omitted when zero |
+| `internal/daemon/daemon.go` | Read the prefetch lock; do not start a second download |
+| `install.sh` | Run `phonon setup` after the binary is installed |
+
+Verify each task with `go test -tags notreesitter ./internal/embed`. t22 also runs `go test -tags noembed ./internal/embed`. t23 also runs `go test -tags notreesitter ./internal/cli ./internal/daemon`. No task downloads a real model.
 
 ## vector-store
 

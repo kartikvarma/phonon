@@ -79,4 +79,8 @@ case ":${PATH}:" in
 *) printf 'install.sh: add %s to PATH\n' "$bindir" >&2 ;;
 esac
 
+if ! "$dest" setup; then
+	printf 'install.sh: setup failed; binary is installed\n' >&2
+fi
+
 PHONON_BIN="$dest" bash "$src/phonon/install-agents.sh" "$src/phonon/skills/phonon"

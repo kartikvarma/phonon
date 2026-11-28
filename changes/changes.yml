@@ -105,7 +105,7 @@ slices:
     status: done
     interfaces: [CLI, Daemon, Store, GrammarCache, MCPServer, AgentSkill, AgentMCP]
   - id: tokens-bpe
-    status: review
+    status: done
     interfaces: [Tokenizer, Packer, TokenExporter, QueryPack, QueryTokens]
     tasks:
       - id: t18
@@ -121,9 +121,21 @@ slices:
         status: done
         path: changes/phonon/t20-tokens-export-ids.md
   - id: embed-runtime
-    status: pending
+    status: review
     interfaces: [ModelSpec, Backend, DeviceInfo, Setup, Prefetch]
-    tasks: []
+    tasks:
+      - id: t21
+        title: ModelSpec registry and pooling
+        status: done
+        path: changes/phonon/t21-model-spec.md
+      - id: t22
+        title: ONNX Runtime backend
+        status: done
+        path: changes/phonon/t22-onnx-backend.md
+      - id: t23
+        title: setup and prefetch
+        status: done
+        path: changes/phonon/t23-setup-prefetch.md
   - id: vector-store
     status: pending
     interfaces: [Chunker, VectorStore]

@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,7 +12,27 @@ import (
 	"time"
 
 	"phonon/internal/daemon"
+	"phonon/internal/embed"
 )
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "phonon-cli-test-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("PHONON_CONFIG_DIR", filepath.Join(dir, "config"))
+	os.Setenv("PHONON_CACHE_DIR", filepath.Join(dir, "cache"))
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func isolateEmbedDirs(t *testing.T) {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(root, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(root, "cache"))
+}
 
 func TestMCPHelpAndUnknownFlag(t *testing.T) {
 	var out bytes.Buffer
@@ -285,6 +307,202 @@ func TestPackAndTokensCLI(t *testing.T) {
 	if code := Run([]string{"tokens", "Foo", "--tokenizer", "./local_tok.json", "--root", root}, &out); code != 0 || !strings.Contains(out.String(), "tokenizer: local_tok.json") {
 		t.Fatalf("tokens relative tokenizer exit %d\n%s", code, out.String())
 	}
+}
+
+func TestSetupPromptsOnDevTTY(t *testing.T) {
+	isolateEmbedDirs(t)
+	t.Setenv("PHONON_MODEL", "gemma2")
+	var gotModel string
+	prevSpawn := spawnPrefetch
+	spawnPrefetch = func(_, model string) error {
+		gotModel = model
+		return nil
+	}
+	var prompt bytes.Buffer
+	prevTTY := openSetupTTY
+	openSetupTTY = func() (io.ReadWriteCloser, error) {
+		return &ttyStub{Reader: bytes.NewReader([]byte("2\n")), w: &prompt}, nil
+	}
+	t.Cleanup(func() {
+		spawnPrefetch = prevSpawn
+		openSetupTTY = prevTTY
+	})
+	var out bytes.Buffer
+	if code := Run([]string{"setup"}, &out); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if gotModel != "" {
+		t.Fatalf("spawned %q while digests are unpinned\n%s", gotModel, out.String())
+	}
+	if !strings.Contains(out.String(), "not pinned") {
+		t.Fatalf("stdout %s", out.String())
+	}
+	if cfg := readSetupConfig(t); cfg.Model != "qwen3" {
+		t.Fatalf("config %+v", cfg)
+	}
+	if !strings.Contains(prompt.String(), "1) gemma2 (default)") || !strings.Contains(prompt.String(), "3) none") || !strings.Contains(prompt.String(), "Select model [1]: ") {
+		t.Fatalf("prompt %q", prompt.String())
+	}
+	if strings.Contains(out.String(), "gemma2 (default)") {
+		t.Fatalf("prompt went to stdout:\n%s", out.String())
+	}
+}
+
+type ttyStub struct {
+	io.Reader
+	w *bytes.Buffer
+}
+
+func (s *ttyStub) Write(p []byte) (int, error) { return s.w.Write(p) }
+func (s *ttyStub) Close() error                { return nil }
+
+func TestSetupNoneWritesConfigWithoutSpawn(t *testing.T) {
+	isolateEmbedDirs(t)
+	t.Setenv("PHONON_MODEL", "qwen3")
+
+	spawned := false
+	prev := spawnPrefetch
+	spawnPrefetch = func(string, string) error {
+		spawned = true
+		return nil
+	}
+	t.Cleanup(func() { spawnPrefetch = prev })
+
+	var out bytes.Buffer
+	if code := Run([]string{"setup", "--model", "none"}, &out); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if spawned {
+		t.Fatal("prefetch spawned for none")
+	}
+	cfg := readSetupConfig(t)
+	if cfg.Model != "none" || cfg.Dims != 256 || cfg.Accelerator != "auto" {
+		t.Fatalf("%+v", cfg)
+	}
+}
+
+func TestSetupSpawnsAndNonTTYDefaults(t *testing.T) {
+	isolateEmbedDirs(t)
+	t.Setenv("PHONON_MODEL", "")
+
+	var gotModel string
+	prevSpawn := spawnPrefetch
+	spawnPrefetch = func(_, model string) error {
+		gotModel = model
+		return nil
+	}
+	prevTTY := openSetupTTY
+	openSetupTTY = func() (io.ReadWriteCloser, error) {
+		return nil, os.ErrClosed
+	}
+	t.Cleanup(func() {
+		spawnPrefetch = prevSpawn
+		openSetupTTY = prevTTY
+	})
+
+	var out bytes.Buffer
+	if code := Run([]string{"setup", "--model", "gemma2"}, &out); code != 0 || gotModel != "" || !strings.Contains(out.String(), "not pinned") {
+		t.Fatalf("exit %d model %q\n%s", code, gotModel, out.String())
+	}
+	if cfg := readSetupConfig(t); cfg.Model != "gemma2" || cfg.Dims != 256 || cfg.Accelerator != "auto" {
+		t.Fatalf("%+v", cfg)
+	}
+
+	gotModel = ""
+	out.Reset()
+	t.Setenv("PHONON_MODEL", "qwen3")
+	if code := Run([]string{"setup", "--yes"}, &out); code != 0 || gotModel != "" || !strings.Contains(out.String(), "not pinned") {
+		t.Fatalf("yes exit %d model %q\n%s", code, gotModel, out.String())
+	}
+	if cfg := readSetupConfig(t); cfg.Model != "qwen3" {
+		t.Fatalf("yes config %+v", cfg)
+	}
+
+	gotModel = ""
+	out.Reset()
+	t.Setenv("PHONON_MODEL", "")
+	if code := Run([]string{"setup"}, &out); code != 0 || gotModel != "" || !strings.Contains(out.String(), "not pinned") {
+		t.Fatalf("notty exit %d model %q\n%s", code, gotModel, out.String())
+	}
+	if cfg := readSetupConfig(t); cfg.Model != "gemma2" {
+		t.Fatalf("notty config %+v", cfg)
+	}
+
+	gotModel = ""
+	t.Setenv("PHONON_MODEL", "none")
+	if code := Run([]string{"setup"}, &out); code != 0 || gotModel != "" {
+		t.Fatalf("notty none exit %d spawned %q\n%s", code, gotModel, out.String())
+	}
+	if cfg := readSetupConfig(t); cfg.Model != "none" {
+		t.Fatalf("%+v", cfg)
+	}
+
+	prevPinned := modelPinned
+	modelPinned = func(string) bool { return true }
+	t.Cleanup(func() { modelPinned = prevPinned })
+	gotModel = ""
+	out.Reset()
+	if code := Run([]string{"setup", "--model", "gemma2"}, &out); code != 0 || gotModel != "gemma2" {
+		t.Fatalf("pinned exit %d model %q\n%s", code, gotModel, out.String())
+	}
+	if strings.Contains(out.String(), "not pinned") {
+		t.Fatalf("pinned stdout %s", out.String())
+	}
+}
+
+func TestSetupAndPrefetchHelp(t *testing.T) {
+	isolateEmbedDirs(t)
+	for _, args := range [][]string{
+		{"setup", "-h"},
+		{"setup", "--help"},
+		{"prefetch", "-h"},
+		{"prefetch", "--help"},
+	} {
+		var out bytes.Buffer
+		if code := Run(args, &out); code != 0 || !strings.Contains(out.String(), "phonon "+args[0]) || strings.Contains(out.String(), "unknown_flag") {
+			t.Fatalf("%v exit %d\n%s", args, code, out.String())
+		}
+	}
+	for _, args := range [][]string{{"setup", "--nope"}, {"prefetch", "--nope"}} {
+		var out bytes.Buffer
+		if code := Run(args, &out); code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
+			t.Fatalf("%v exit %d\n%s", args, code, out.String())
+		}
+	}
+}
+
+func TestPrefetchCLI(t *testing.T) {
+	isolateEmbedDirs(t)
+	t.Setenv("PHONON_MODEL", "")
+	var out bytes.Buffer
+	if code := Run([]string{"prefetch"}, &out); code != 2 || !strings.Contains(out.String(), "error: invalid_query") || !strings.Contains(out.String(), "no model") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	out.Reset()
+	if code := Run([]string{"prefetch", "--model", "nope"}, &out); code != 2 || !strings.Contains(out.String(), "error: invalid_query") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	out.Reset()
+	if code := Run([]string{"prefetch", "--model", "gemma2"}, &out); code != 1 || !strings.Contains(out.String(), "error: io_error") || !strings.Contains(out.String(), "sha256") {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+}
+
+func readSetupConfig(t *testing.T) embed.Config {
+	t.Helper()
+	path, err := embed.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg embed.Config
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }
 
 func shortRoot(t *testing.T) string {
