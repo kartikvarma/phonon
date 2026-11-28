@@ -18,6 +18,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"golang.org/x/sys/unix"
 
+	"phonon/internal/embed"
 	"phonon/internal/fuzzy"
 	"phonon/internal/grammar"
 	"phonon/internal/index"
@@ -537,12 +538,23 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 	if !indexPartial {
 		partial = false
 	}
+	msg := message(phase, indexed, listed, symbolled, toSymbol, downloading, unavailable)
+	var model, accel string
+	if cfg, err := embed.LoadConfig(); err == nil && (cfg.Model == "gemma2" || cfg.Model == "qwen3") {
+		model = cfg.Model
+		accel = cfg.Accelerator
+		if dir, err := embed.CacheDir(); err == nil {
+			if active, pct := embed.DownloadStatus(dir, cfg.Model); active {
+				msg += fmt.Sprintf(" Downloading %s (%d%%).", cfg.Model, pct)
+			}
+		}
+	}
 	return query.Response{
 		OK:      true,
 		Partial: partial,
 		Status: query.Status{
 			Phase:          phase,
-			Message:        message(phase, indexed, listed, symbolled, toSymbol, downloading, unavailable),
+			Message:        msg,
 			FilesListed:    listed,
 			FilesIndexed:   indexed,
 			FilesSymbolled: symbolled,
@@ -555,6 +567,8 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 			SymbolMs:       symbolMs,
 			SaveMs:         saveMs,
 			IndexBytes:     indexBytes,
+			Accelerator:    accel,
+			Model:          model,
 		},
 	}
 }

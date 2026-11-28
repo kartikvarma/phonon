@@ -15,9 +15,17 @@ import (
 	"syscall"
 
 	"phonon/internal/daemon"
+	"phonon/internal/embed"
 	"phonon/internal/mcp"
 	"phonon/internal/query"
 )
+
+var spawnPrefetch = embed.SpawnPrefetch
+
+var stdinIsTTY = func() bool {
+	fi, err := os.Stdin.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
 
 // Run executes one invocation. args does not include the program name.
 func Run(args []string, stdout io.Writer) int {
@@ -46,6 +54,10 @@ func Run(args []string, stdout io.Writer) int {
 		return runTokens(args[1:], stdout)
 	case "status":
 		return runStatus(args[1:], stdout, false)
+	case "setup":
+		return runSetup(args[1:], stdout)
+	case "prefetch":
+		return runPrefetch(args[1:], stdout)
 	case "mcp":
 		return runMCP(args[1:], stdout)
 	default:
@@ -79,6 +91,127 @@ func runMCP(args []string, stdout io.Writer) int {
 		return rootMissing(stdout)
 	}
 	if err := mcp.Serve(context.Background(), root, os.Stdin, stdout); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func runSetup(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "model")
+	if code := rejectUnknown(args, stdout, "model", "yes", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	model := fs.String("model", "", "gemma2, qwen3, or none")
+	yes := fs.Bool("yes", false, "skip the prompt")
+	help := fs.Bool("help", false, "show help")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, setupHelp)
+		return 0
+	}
+	if len(fs.Args()) > 0 {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: "unexpected argument"}}))
+		return 2
+	}
+	id, err := selectModel(*model, *yes, stdout)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 2
+	}
+	spec, err := embed.Lookup(id)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 2
+	}
+	dims := spec.DefaultDims
+	if dims == 0 {
+		dims = 256
+	}
+	if err := embed.SaveConfig(embed.Config{Model: id, Dims: dims, Accelerator: "auto"}); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 1
+	}
+	if id == "none" {
+		return 0
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 1
+	}
+	if err := spawnPrefetch(exe, id); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 1
+	}
+	return 0
+}
+
+func selectModel(flagModel string, yes bool, stdout io.Writer) (string, error) {
+	h := embed.Probe()
+	if flagModel != "" {
+		return embed.Choose(h, flagModel, nil)
+	}
+	if yes || !stdinIsTTY() {
+		m := os.Getenv("PHONON_MODEL")
+		if m == "" {
+			m = "gemma2"
+		}
+		return embed.Choose(h, m, nil)
+	}
+	fmt.Fprint(stdout, embed.OfferText(h))
+	return embed.Choose(h, "", os.Stdin)
+}
+
+func runPrefetch(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "model")
+	if code := rejectUnknown(args, stdout, "model", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("prefetch", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	model := fs.String("model", "", "gemma2 or qwen3")
+	help := fs.Bool("help", false, "show help")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, prefetchHelp)
+		return 0
+	}
+	if len(fs.Args()) > 0 {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: "unexpected argument"}}))
+		return 2
+	}
+	id := *model
+	if id == "" {
+		if cfg, err := embed.LoadConfig(); err == nil {
+			id = cfg.Model
+		}
+	}
+	if id == "" {
+		id = os.Getenv("PHONON_MODEL")
+	}
+	if id == "" || id == "none" {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: "no model to prefetch"}}))
+		return 2
+	}
+	if _, err := embed.Lookup(id); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 2
+	}
+	cache, err := embed.CacheDir()
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 1
+	}
+	if err := embed.Prefetch(context.Background(), id, cache, embed.Artifacts(id), nil); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
 		return 1
 	}
 	return 0
@@ -630,8 +763,16 @@ phonon map [QUERY] [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--fields 
 phonon pack QUERY [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--prune] [--focal N] [--partial] [--fields LIST] [--json]
 phonon tokens QUERY [--root PATH] [--format ids|vec] [--dtype fp16|int8] [--tokens N] [--tokenizer NAME|PATH] [--prune] [--partial] [--json]
 phonon status [--root PATH] [--json]
+phonon setup [--model gemma2|qwen3|none] [--yes]
+phonon prefetch [--model gemma2|qwen3]
 phonon mcp --root PATH
 phonon daemon --root PATH
+`
+
+const setupHelp = `phonon setup [--model gemma2|qwen3|none] [--yes]
+`
+
+const prefetchHelp = `phonon prefetch [--model gemma2|qwen3]
 `
 
 const defineHelp = `phonon define NAME [--root PATH] [--partial] [--fields LIST] [--json]

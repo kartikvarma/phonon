@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"phonon/internal/daemon"
+	"phonon/internal/embed"
 )
 
 func TestMCPHelpAndUnknownFlag(t *testing.T) {
@@ -285,6 +287,93 @@ func TestPackAndTokensCLI(t *testing.T) {
 	if code := Run([]string{"tokens", "Foo", "--tokenizer", "./local_tok.json", "--root", root}, &out); code != 0 || !strings.Contains(out.String(), "tokenizer: local_tok.json") {
 		t.Fatalf("tokens relative tokenizer exit %d\n%s", code, out.String())
 	}
+}
+
+func TestSetupNoneWritesConfigWithoutSpawn(t *testing.T) {
+	t.Setenv("PHONON_MODEL", "qwen3")
+
+	spawned := false
+	prev := spawnPrefetch
+	spawnPrefetch = func(string, string) error {
+		spawned = true
+		return nil
+	}
+	t.Cleanup(func() { spawnPrefetch = prev })
+
+	var out bytes.Buffer
+	if code := Run([]string{"setup", "--model", "none"}, &out); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if spawned {
+		t.Fatal("prefetch spawned for none")
+	}
+	cfg := readSetupConfig(t)
+	if cfg.Model != "none" || cfg.Dims != 256 || cfg.Accelerator != "auto" {
+		t.Fatalf("%+v", cfg)
+	}
+}
+
+func TestSetupSpawnsAndNonTTYDefaults(t *testing.T) {
+	t.Setenv("PHONON_MODEL", "")
+
+	var gotModel string
+	prevSpawn := spawnPrefetch
+	spawnPrefetch = func(_, model string) error {
+		gotModel = model
+		return nil
+	}
+	prevTTY := stdinIsTTY
+	stdinIsTTY = func() bool { return false }
+	t.Cleanup(func() {
+		spawnPrefetch = prevSpawn
+		stdinIsTTY = prevTTY
+	})
+
+	var out bytes.Buffer
+	if code := Run([]string{"setup", "--model", "gemma2"}, &out); code != 0 || gotModel != "gemma2" {
+		t.Fatalf("exit %d model %q\n%s", code, gotModel, out.String())
+	}
+	if cfg := readSetupConfig(t); cfg.Model != "gemma2" || cfg.Dims != 256 || cfg.Accelerator != "auto" {
+		t.Fatalf("%+v", cfg)
+	}
+
+	gotModel = ""
+	t.Setenv("PHONON_MODEL", "qwen3")
+	if code := Run([]string{"setup", "--yes"}, &out); code != 0 || gotModel != "qwen3" {
+		t.Fatalf("yes exit %d model %q\n%s", code, gotModel, out.String())
+	}
+
+	gotModel = ""
+	t.Setenv("PHONON_MODEL", "")
+	if code := Run([]string{"setup"}, &out); code != 0 || gotModel != "gemma2" {
+		t.Fatalf("notty exit %d model %q\n%s", code, gotModel, out.String())
+	}
+
+	gotModel = ""
+	t.Setenv("PHONON_MODEL", "none")
+	if code := Run([]string{"setup"}, &out); code != 0 || gotModel != "" {
+		t.Fatalf("notty none exit %d spawned %q\n%s", code, gotModel, out.String())
+	}
+	if cfg := readSetupConfig(t); cfg.Model != "none" {
+		t.Fatalf("%+v", cfg)
+	}
+}
+
+func readSetupConfig(t *testing.T) embed.Config {
+	t.Helper()
+	path, err := embed.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg embed.Config
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }
 
 func shortRoot(t *testing.T) string {

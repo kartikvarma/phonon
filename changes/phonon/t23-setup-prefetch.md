@@ -2,17 +2,17 @@
 
 - **id:** t23
 - **slice:** embed-runtime
-- **status:** pending
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] `phonon setup` probes RAM and accelerators, writes `os.UserConfigDir()/phonon/config.json`, and returns exit 0 without waiting for a download.
-- [ ] With a terminal, the prompt offers `gemma2` (default), `qwen3`, and `none`. `qwen3` is marked recommended only when `ModelSpec.Allowed` is true. Without a terminal, `PHONON_MODEL` wins, otherwise `gemma2`.
-- [ ] Unless the choice is `none`, setup spawns `phonon prefetch --model <id>` with `Setsid: true` and does not wait for it.
-- [ ] `phonon prefetch` holds `<cache>/phonon/models/<id>.lock` with the live PID, writes `<id>.progress`, downloads to `.tmp`, checks SHA-256, and renames into place. A bad digest deletes the temp file and returns an error.
-- [ ] A daemon that sees a lock whose PID is alive reports `Downloading <model> (<pct>%).` on the status message and does not start a download. `find` and `search` stay available.
-- [ ] `install.sh` runs `"$dest" setup` after the binary is installed and before `install-agents.sh`.
-- [ ] `status --json` adds `filesEmbedded`, `chunksEmbedded`, `embedMs`, `accelerator`, and `model`, each omitted when zero or empty.
+- [x] `phonon setup` probes RAM and accelerators, writes `os.UserConfigDir()/phonon/config.json`, and returns exit 0 without waiting for a download.
+- [x] With a terminal, the prompt offers `gemma2` (default), `qwen3`, and `none`. `qwen3` is marked recommended only when `ModelSpec.Allowed` is true. Without a terminal, `PHONON_MODEL` wins, otherwise `gemma2`.
+- [x] Unless the choice is `none`, setup spawns `phonon prefetch --model <id>` with `Setsid: true` and does not wait for it.
+- [x] `phonon prefetch` holds `<cache>/phonon/models/<id>.lock` with the live PID, writes `<id>.progress`, downloads to `.tmp`, checks SHA-256, and renames into place. A bad digest deletes the temp file and returns an error.
+- [x] A daemon that sees a lock whose PID is alive reports `Downloading <model> (<pct>%).` on the status message and does not start a download. `find` and `search` stay available.
+- [x] `install.sh` runs `"$dest" setup` after the binary is installed and before `install-agents.sh`.
+- [x] `status --json` adds `filesEmbedded`, `chunksEmbedded`, `embedMs`, `accelerator`, and `model`, each omitted when zero or empty.
 
 ## Interfaces this task owns
 

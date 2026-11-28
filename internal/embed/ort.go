@@ -11,8 +11,6 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-const ortVersion = "1.27.0"
-
 func ortLibName() string {
 	if runtime.GOOS == "darwin" {
 		return "libonnxruntime.dylib"

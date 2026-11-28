@@ -9,11 +9,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"phonon/internal/embed"
 	"phonon/internal/mcp"
 	"phonon/internal/query"
 	"phonon/internal/store"
@@ -42,6 +44,76 @@ func TestFindAfterBuild(t *testing.T) {
 	}
 	if len(resp.Hits) != 1 || resp.Hits[0].Path != "alpha.go" || resp.Hits[0].Kind != "path" {
 		t.Fatalf("%+v", resp.Hits)
+	}
+}
+
+func TestStatusReportsLivePrefetch(t *testing.T) {
+	t.Setenv("PHONON_MODEL", "")
+
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := embed.CacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := filepath.Join(cache, "models")
+	if err := os.MkdirAll(models, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		os.Remove(filepath.Join(models, "gemma2.lock"))
+		os.Remove(filepath.Join(models, "gemma2.progress"))
+		if path, err := embed.ConfigPath(); err == nil {
+			os.Remove(path)
+		}
+	})
+	if err := os.WriteFile(filepath.Join(models, "gemma2.lock"), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(models, "gemma2.progress"), []byte("40"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nfunc Hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	st := d.Handle(t.Context(), query.Request{Op: "status"})
+	if !st.OK || st.Status.Message != "Index ready. Downloading gemma2 (40%)." {
+		t.Fatalf("%+v", st.Status)
+	}
+	if st.Status.Model != "gemma2" || st.Status.Accelerator != "auto" {
+		t.Fatalf("%+v", st.Status)
+	}
+	raw, err := json.Marshal(st.Status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"filesEmbedded", "chunksEmbedded", "embedMs"} {
+		if bytes.Contains(raw, []byte(gone)) {
+			t.Fatalf("zero field %s in %s", gone, raw)
+		}
+	}
+	found := d.Handle(t.Context(), query.Request{Op: "find", Query: "alpha", Limit: 10})
+	if !found.OK || len(found.Hits) != 1 {
+		t.Fatalf("find %+v %+v", found.Error, found.Hits)
+	}
+	searched := d.Handle(t.Context(), query.Request{Op: "search", Query: "Hello", Limit: 10})
+	if !searched.OK || len(searched.Hits) == 0 {
+		t.Fatalf("search %+v hits %d", searched.Error, len(searched.Hits))
+	}
+
+	if err := embed.SaveConfig(embed.Config{Model: "none", Dims: 256, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	st = d.Handle(t.Context(), query.Request{Op: "status"})
+	if st.Status.Message != "Index ready." || st.Status.Model != "" || st.Status.Accelerator != "" {
+		t.Fatalf("none %+v", st.Status)
 	}
 }
 
