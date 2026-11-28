@@ -1,9 +1,11 @@
 package embed
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,7 +13,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestOfferTextAndChoose(t *testing.T) {
@@ -113,8 +117,12 @@ func TestPrefetchDigest(t *testing.T) {
 	if err != nil || string(got) != string(lib) {
 		t.Fatalf("runtime %q %v", got, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "models", "gemma2", "tokenizer.json.tmp")); !os.IsNotExist(err) {
+	pidTmp := filepath.Join(dir, "models", "gemma2", "tokenizer.json.tmp."+strconv.Itoa(os.Getpid()))
+	if _, err := os.Stat(pidTmp); !os.IsNotExist(err) {
 		t.Fatalf("tmp left behind: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "models", "gemma2", "tokenizer.json.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("shared tmp left behind: %v", err)
 	}
 	prog, err := os.ReadFile(filepath.Join(dir, "models", "gemma2.progress"))
 	if err != nil || strings.TrimSpace(string(prog)) != "100" {
@@ -131,7 +139,7 @@ func TestPrefetchDigest(t *testing.T) {
 	if hits != badHits+1 {
 		t.Fatalf("hits %d, want one more request", hits)
 	}
-	if _, statErr := os.Stat(filepath.Join(dir, "models", "gemma2", "tokenizer.json.tmp")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(pidTmp); !os.IsNotExist(statErr) {
 		t.Fatalf("bad digest left tmp: %v", statErr)
 	}
 	got, err = os.ReadFile(filepath.Join(dir, "models", "gemma2", "tokenizer.json"))
@@ -150,6 +158,123 @@ func TestPrefetchDigest(t *testing.T) {
 	if err == nil || hits != before {
 		t.Fatalf("empty sha err %v hits %d", err, hits)
 	}
+}
+
+func TestPrefetchSecondDoesNotDownload(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("tokenizer-bytes")
+	sum := sha256.Sum256(payload)
+	var hits int
+	hold := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	letGo := func() { once.Do(func() { close(release) }) }
+	defer letGo()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			close(hold)
+			<-release
+		}
+		w.Write(payload)
+	}))
+	defer srv.Close()
+	art := []Artifact{{Name: "tokenizer.json", URL: srv.URL, SHA256: hex.EncodeToString(sum[:])}}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Prefetch(context.Background(), "gemma2", dir, art, srv.Client())
+	}()
+	select {
+	case <-hold:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first prefetch did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := Prefetch(ctx, "gemma2", dir, art, srv.Client()); err == nil {
+		t.Fatal("second prefetch downloaded")
+	}
+	if hits != 1 {
+		t.Fatalf("hits %d", hits)
+	}
+	lock := filepath.Join(dir, "models", "gemma2.lock")
+	if _, err := os.Stat(lock); err != nil {
+		t.Fatalf("lock removed while held: %v", err)
+	}
+	letGo()
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(lock); !os.IsNotExist(err) {
+		t.Fatalf("owner left lock: %v", err)
+	}
+
+	// A dead PID does not block a later prefetch.
+	if err := os.MkdirAll(filepath.Dir(lock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, []byte("999999999"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := hits
+	if err := Prefetch(context.Background(), "gemma2", dir, art, srv.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if hits != before+1 {
+		t.Fatalf("dead lock hits %d, want %d", hits, before+1)
+	}
+}
+
+func TestPrefetchPrivateTempFileHash(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("file-bytes")
+	sum := sha256.Sum256(payload)
+	pid := strconv.Itoa(os.Getpid())
+	tmp := filepath.Join(dir, "models", "gemma2", "tokenizer.json.tmp."+pid)
+	saw := false
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Status:        "200 OK",
+			Header:        make(http.Header),
+			ContentLength: int64(len(payload)),
+			Body: io.NopCloser(&checkReader{r: bytes.NewReader(payload), fn: func() {
+				if _, err := os.Stat(tmp); err != nil {
+					t.Errorf("private temp: %v", err)
+					return
+				}
+				saw = true
+			}}),
+		}, nil
+	})}
+	art := []Artifact{{Name: "tokenizer.json", URL: "http://prefetch.invalid/tok", SHA256: hex.EncodeToString(sum[:])}}
+	if err := Prefetch(context.Background(), "gemma2", dir, art, client); err != nil || !saw {
+		t.Fatalf("err %v saw %v", err, saw)
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("temp remains: %v", err)
+	}
+	bad := art
+	bad[0].SHA256 = strings.Repeat("ab", 32)
+	if err := Prefetch(context.Background(), "gemma2", dir, bad, client); err == nil {
+		t.Fatal("expected digest error")
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("bad digest left %s: %v", tmp, err)
+	}
+}
+
+type checkReader struct {
+	r  io.Reader
+	fn func()
+}
+
+func (c *checkReader) Read(p []byte) (int, error) {
+	if c.fn != nil {
+		c.fn()
+		c.fn = nil
+	}
+	return c.r.Read(p)
 }
 
 func TestConfigAndProbe(t *testing.T) {

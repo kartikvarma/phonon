@@ -97,10 +97,10 @@ func Prefetch(ctx context.Context, model, cacheDir string, artifacts []Artifact,
 		return err
 	}
 	lockPath := filepath.Join(modelDir, model+".lock")
-	if err := os.WriteFile(lockPath, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+	if err := createLock(lockPath); err != nil {
 		return err
 	}
-	defer os.Remove(lockPath)
+	defer releaseLock(lockPath)
 	progressPath := filepath.Join(modelDir, model+".progress")
 	if client == nil {
 		client = http.DefaultClient
@@ -148,13 +148,12 @@ func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	tmp := dest + ".tmp"
+	tmp := dest + ".tmp." + strconv.Itoa(os.Getpid())
 	f, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
-	h := sha256.New()
-	if err := copyProgress(f, io.TeeReader(resp.Body, h), resp.ContentLength, progressPath, base, span); err != nil {
+	if err := copyProgress(f, resp.Body, resp.ContentLength, progressPath, base, span); err != nil {
 		f.Close()
 		os.Remove(tmp)
 		return err
@@ -163,7 +162,11 @@ func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest
 		os.Remove(tmp)
 		return err
 	}
-	sum := hex.EncodeToString(h.Sum(nil))
+	sum, err := hashFile(tmp)
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
 	if !strings.EqualFold(sum, strings.TrimSpace(a.SHA256)) {
 		os.Remove(tmp)
 		return fmt.Errorf("sha256 mismatch for %s", a.Name)
@@ -173,6 +176,71 @@ func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest
 		return err
 	}
 	return nil
+}
+
+func createLock(path string) error {
+	pid := strconv.Itoa(os.Getpid())
+	for try := 0; try < 2; try++ {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			_, werr := f.WriteString(pid)
+			cerr := f.Close()
+			if werr != nil || cerr != nil {
+				releaseLock(path)
+				if werr != nil {
+					return werr
+				}
+				return cerr
+			}
+			return nil
+		}
+		if !os.IsExist(err) {
+			return err
+		}
+		if lockHeld(path) {
+			return fmt.Errorf("%s: prefetch in progress", filepath.Base(path))
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return fmt.Errorf("%s: prefetch in progress", filepath.Base(path))
+}
+
+func releaseLock(path string) {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(string(body)) != strconv.Itoa(os.Getpid()) {
+		return
+	}
+	os.Remove(path)
+}
+
+func lockHeld(path string) bool {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(body)))
+	if err != nil {
+		return false
+	}
+	return pidAlive(pid)
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func copyProgress(dst io.Writer, src io.Reader, total int64, progressPath string, base, span int) error {

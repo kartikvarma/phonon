@@ -22,9 +22,9 @@ import (
 
 var spawnPrefetch = embed.SpawnPrefetch
 
-var stdinIsTTY = func() bool {
-	fi, err := os.Stdin.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+// openSetupTTY is the model prompt. Production opens /dev/tty so `curl | bash` still asks.
+var openSetupTTY = func() (io.ReadWriteCloser, error) {
+	return os.OpenFile("/dev/tty", os.O_RDWR, 0)
 }
 
 // Run executes one invocation. args does not include the program name.
@@ -118,7 +118,7 @@ func runSetup(args []string, stdout io.Writer) int {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: "unexpected argument"}}))
 		return 2
 	}
-	id, err := selectModel(*model, *yes, stdout)
+	id, err := selectModel(*model, *yes)
 	if err != nil {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
 		return 2
@@ -151,20 +151,23 @@ func runSetup(args []string, stdout io.Writer) int {
 	return 0
 }
 
-func selectModel(flagModel string, yes bool, stdout io.Writer) (string, error) {
+func selectModel(flagModel string, yes bool) (string, error) {
 	h := embed.Probe()
 	if flagModel != "" {
 		return embed.Choose(h, flagModel, nil)
 	}
-	if yes || !stdinIsTTY() {
-		m := os.Getenv("PHONON_MODEL")
-		if m == "" {
-			m = "gemma2"
+	if !yes {
+		if tty, err := openSetupTTY(); err == nil {
+			defer tty.Close()
+			fmt.Fprint(tty, embed.OfferText(h))
+			return embed.Choose(h, "", tty)
 		}
-		return embed.Choose(h, m, nil)
 	}
-	fmt.Fprint(stdout, embed.OfferText(h))
-	return embed.Choose(h, "", os.Stdin)
+	m := os.Getenv("PHONON_MODEL")
+	if m == "" {
+		m = "gemma2"
+	}
+	return embed.Choose(h, m, nil)
 }
 
 func runPrefetch(args []string, stdout io.Writer) int {

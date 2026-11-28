@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -289,6 +290,46 @@ func TestPackAndTokensCLI(t *testing.T) {
 	}
 }
 
+func TestSetupPromptsOnDevTTY(t *testing.T) {
+	t.Setenv("PHONON_MODEL", "gemma2")
+	var gotModel string
+	prevSpawn := spawnPrefetch
+	spawnPrefetch = func(_, model string) error {
+		gotModel = model
+		return nil
+	}
+	var prompt bytes.Buffer
+	prevTTY := openSetupTTY
+	openSetupTTY = func() (io.ReadWriteCloser, error) {
+		return &ttyStub{Reader: bytes.NewReader([]byte("2\n")), w: &prompt}, nil
+	}
+	t.Cleanup(func() {
+		spawnPrefetch = prevSpawn
+		openSetupTTY = prevTTY
+	})
+	var out bytes.Buffer
+	if code := Run([]string{"setup"}, &out); code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if gotModel != "qwen3" {
+		t.Fatalf("model %q stdout %s", gotModel, out.String())
+	}
+	if !strings.Contains(prompt.String(), "1) gemma2 (default)") || !strings.Contains(prompt.String(), "3) none") {
+		t.Fatalf("prompt %q", prompt.String())
+	}
+	if strings.Contains(out.String(), "gemma2 (default)") {
+		t.Fatalf("prompt went to stdout:\n%s", out.String())
+	}
+}
+
+type ttyStub struct {
+	io.Reader
+	w *bytes.Buffer
+}
+
+func (s *ttyStub) Write(p []byte) (int, error) { return s.w.Write(p) }
+func (s *ttyStub) Close() error                { return nil }
+
 func TestSetupNoneWritesConfigWithoutSpawn(t *testing.T) {
 	t.Setenv("PHONON_MODEL", "qwen3")
 
@@ -322,11 +363,13 @@ func TestSetupSpawnsAndNonTTYDefaults(t *testing.T) {
 		gotModel = model
 		return nil
 	}
-	prevTTY := stdinIsTTY
-	stdinIsTTY = func() bool { return false }
+	prevTTY := openSetupTTY
+	openSetupTTY = func() (io.ReadWriteCloser, error) {
+		return nil, os.ErrClosed
+	}
 	t.Cleanup(func() {
 		spawnPrefetch = prevSpawn
-		stdinIsTTY = prevTTY
+		openSetupTTY = prevTTY
 	})
 
 	var out bytes.Buffer
