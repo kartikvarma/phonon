@@ -144,7 +144,7 @@ slices:
     tasks:
       - id: t24
         title: "AST chunker and chunk hashes"
-        status: pending
+        status: done
         path: changes/phonon/t24-chunker.md
       - id: t25
         title: "vectors.bin codec and mmap VectorStore"

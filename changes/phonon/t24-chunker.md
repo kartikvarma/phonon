@@ -2,14 +2,14 @@
 
 - **id:** t24
 - **slice:** vector-store
-- **status:** pending
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] Every `func`, `method`, `class`, `struct`, or `interface` symbol with `SpanKnown` becomes one chunk over `[StartLine, EndLine]`. `SymbolID` is the symbol ID.
-- [ ] A symbol whose formatted text counts more than `spec.MaxTokens` splits into line windows that each fit, and each window after the first starts on the earliest line that keeps at least 32 tokens of overlap. A single line longer than the cap is its own window.
-- [ ] A file with no such symbol splits into 128-line windows with a 16-line overlap. `SymbolID` is `0`. An empty file has no chunks.
-- [ ] `Text` is `spec.FormatDoc(path, name, code)`. `Hash` is `sha256(spec.ID + "\x00" + Text)`. The same input returns the same chunks in the same order.
+- [x] Every `func`, `method`, `class`, `struct`, or `interface` symbol with `SpanKnown` becomes one chunk over `[StartLine, EndLine]`. `SymbolID` is the symbol ID.
+- [x] A symbol whose formatted text counts more than `spec.MaxTokens` splits into line windows that each fit, and each window after the first starts on the earliest line that keeps at least 32 tokens of overlap. A single line longer than the cap is its own window.
+- [x] A file with no such symbol splits into 128-line windows with a 16-line overlap. `SymbolID` is `0`. An empty file has no chunks.
+- [x] `Text` is `spec.FormatDoc(path, name, code)`. `Hash` is `sha256(spec.ID + "\x00" + Text)`. The same input returns the same chunks in the same order.
 
 ## Interfaces this task owns
 
