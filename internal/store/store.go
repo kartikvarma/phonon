@@ -3,8 +3,10 @@ package store
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/gob"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -459,19 +461,9 @@ func (s *Store) Save(dir string) error {
 	}
 	dstPayload := filepath.Join(dir, payloadName)
 	prevPayload := filepath.Join(dir, prevPayloadName)
-	_ = os.Remove(prevPayload)
-	linkedPrev := false
-	movedPrev := false
-	if _, statErr := os.Lstat(dstPayload); statErr == nil {
-		if err := os.Link(dstPayload, prevPayload); err == nil {
-			linkedPrev = true
-		} else if err := os.Rename(dstPayload, prevPayload); err == nil {
-			movedPrev = true
-		} else {
-			return err
-		}
-	} else if !os.IsNotExist(statErr) {
-		return statErr
+	keptPrev, linkedPrev, movedPrev, err := preservePrevPayload(dir, dstPayload, prevPayload)
+	if err != nil {
+		return err
 	}
 	if err := os.Rename(payloadPath, dstPayload); err != nil {
 		if movedPrev {
@@ -481,15 +473,24 @@ func (s *Store) Save(dir string) error {
 		}
 		return err
 	}
-	if err := os.Rename(filepath.Join(tmp, manifestName), filepath.Join(dir, manifestName)); err != nil {
-		if linkedPrev || movedPrev {
+	if err := syncDir(dir); err != nil {
+		if keptPrev || linkedPrev || movedPrev {
 			_ = os.Rename(prevPayload, dstPayload)
+			_ = syncDir(dir)
 		}
 		return err
 	}
-	if linkedPrev || movedPrev {
+	if err := os.Rename(filepath.Join(tmp, manifestName), filepath.Join(dir, manifestName)); err != nil {
+		if keptPrev || linkedPrev || movedPrev {
+			_ = os.Rename(prevPayload, dstPayload)
+			_ = syncDir(dir)
+		}
+		return err
+	}
+	if keptPrev || linkedPrev || movedPrev {
 		_ = os.Remove(prevPayload)
 	}
+	_ = syncDir(dir)
 	if (view.base != nil && len(view.Postings) == 0) || view.TrigramCount() > materializeTrigramLimit {
 		if newBase, openErr := openMmapBase(filepath.Join(dir, payloadName), sum[:]); openErr == nil {
 			s.mu.Lock()
@@ -511,23 +512,93 @@ func (s *Store) Save(dir string) error {
 	return nil
 }
 
-func readSnapshot(dir string) (*Snapshot, uint32, bool) {
+func syncDir(dir string) error {
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	err = unix.Fsync(fd)
+	if closeErr := unix.Close(fd); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func readManifest(dir string) (diskManifest, bool) {
 	manifestBytes, err := os.ReadFile(filepath.Join(dir, manifestName))
 	if err != nil {
-		return nil, 1, false
+		return diskManifest{}, false
 	}
 	var manifest diskManifest
 	if err := gob.NewDecoder(bytes.NewReader(manifestBytes)).Decode(&manifest); err != nil {
-		return nil, 1, false
+		return diskManifest{}, false
 	}
-	if manifest.Version != snapshotVersion {
-		return nil, 1, false
+	if manifest.Version != snapshotVersion || len(manifest.PayloadSHA256) != sha256.Size {
+		return diskManifest{}, false
 	}
-	base, err := openMmapBase(filepath.Join(dir, payloadName), manifest.PayloadSHA256)
+	return manifest, true
+}
+
+func fileMatchesSHA256(path string, want []byte) bool {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		base, err = openMmapBase(filepath.Join(dir, prevPayloadName), manifest.PayloadSHA256)
+		return false
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return bytes.Equal(h.Sum(nil), want)
+}
+
+func preservePrevPayload(dir, dstPayload, prevPayload string) (kept, linked, moved bool, err error) {
+	if _, statErr := os.Lstat(prevPayload); statErr == nil {
+		if m, ok := readManifest(dir); ok && fileMatchesSHA256(dstPayload, m.PayloadSHA256) {
+			if rmErr := os.Remove(prevPayload); rmErr != nil {
+				return false, false, false, rmErr
+			}
+		} else {
+			// Torn snapshot or unreadable manifest: keep prevPayload intact until the new manifest lands.
+			return true, false, false, nil
+		}
+	} else if !os.IsNotExist(statErr) {
+		return false, false, false, statErr
+	}
+	if _, statErr := os.Lstat(dstPayload); statErr == nil {
+		if err := os.Link(dstPayload, prevPayload); err == nil {
+			return false, true, false, nil
+		} else if err := os.Rename(dstPayload, prevPayload); err == nil {
+			return false, false, true, nil
+		} else {
+			return false, false, false, err
+		}
+	} else if !os.IsNotExist(statErr) {
+		return false, false, false, statErr
+	}
+	return false, false, false, nil
+}
+
+func readSnapshot(dir string) (*Snapshot, uint32, bool) {
+	manifest, ok := readManifest(dir)
+	if !ok {
+		return nil, 1, false
+	}
+	dstPayload := filepath.Join(dir, payloadName)
+	prevPayload := filepath.Join(dir, prevPayloadName)
+	base, err := openMmapBase(dstPayload, manifest.PayloadSHA256)
+	if err != nil {
+		base, err = openMmapBase(prevPayload, manifest.PayloadSHA256)
 		if err != nil {
 			return nil, 1, false
+		}
+		if os.Rename(prevPayload, dstPayload) == nil {
+			_ = syncDir(dir)
 		}
 	}
 	files, syms, edges, maxID, ok := base.decodeRecords()

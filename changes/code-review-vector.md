@@ -12,9 +12,14 @@ Commits:
 - `0516aeb` t26: add the non-blocking daemon embedding phase
 - `50778e2` vectors: reject symlinks/FIFOs/huge dims and simplify encoding
 - `3afa771` store,daemon: reject symlinked snapshot dir, enforce 0700/0600, shrink embedPass
+- `8ee6088` vectors,store: preserve encoded rows on reuse, fsync vectors.bin, keep prev snapshot payload
+- `2e0cf70` daemon: resolve code-review-vector issues (prefetch retry, lossless reuse, save/width errors)
 
 14 files changed, 1676 insertions, 50 deletions.
-Issue counts: 1 bug, 3 suggestions, 0 nits.
+Issue counts at first pass: 1 bug, 3 suggestions, 0 nits.
+
+Second pass reviewed `8ee6088` and `2e0cf70` (`3afa771`..`2e0cf70`). 7 files changed, 598 insertions, 21 deletions. Line numbers on Issue 5 are the files at `2e0cf70`. Issues 1, 2, and 4 stay resolved. Issue 3 is only partly fixed; the remainder is Issue 5.
+Open now: 1 bug.
 
 Fix every issue whose status is `open`. Update that issue's status to `resolved` when the change and a test that locks the behavior are in place. Leave the description and suggestion as written so the review record stays intact.
 
@@ -28,6 +33,8 @@ go build -tags notreesitter -o phonon ./cmd/phonon
 ## Summary
 
 The slice adds symbol and line-window chunking, a little-endian `vectors.bin` mmap store, and a daemon embedding pass that batches 16 chunks and does not block `find`, `search`, or symbol queries. Chunk bounds, the on-disk section layout, hash reuse, and replacing a mapped file by rename all look correct. The hole that matters is the prefetch path: a live download lock skips the pass and never schedules another, so after the lock clears a configured model neither embeds nor reports embeddings unavailable. Startup also always rebuilds the set from fp16-decoded values, so a read error or a failed save can drop or fail to persist chunks while status still looks successful.
+
+Second pass: Issues 1, 2, and 4 are fixed and locked by tests. A live prefetch lock requeues the pass and, once the lock drops with no further file events, the daemon either embeds or reports embeddings unavailable; hash hits copy encoded rows, a non-`IsNotExist` read keeps the previous rows, and an unchanged restart leaves `vectors.bin` byte-identical; a wrong-width batch or a failed `vectors.Save` stays unavailable with zero embed counts, and the temp file is fsynced before rename. Issue 3's `Load` fallback and the rollback from an already-consistent `files.gob` work, but the next `Save` deletes that fallback before the new manifest is committed. The dominant remaining risk is that a torn snapshot (bad `files.gob`, good `files.gob.prev`) becomes unrecoverable on the healing save `Build` runs at startup.
 
 ## Issues
 
@@ -53,4 +60,10 @@ The slice adds symbol and line-window chunking, a little-endian `vectors.bin` mm
 - File: internal/daemon/daemon.go:1821
 - Description: If `next.Save` fails, the error is logged and the pass still clears `embedUnavailable` and publishes `filesEmbedded`, `chunksEmbedded`, and `embedMs`. Status then matches a durable embed. `vectors.Save` (`internal/vectors/vectors.go:219`) also writes the temp file and renames it without an `fsync`, unlike `writeBinaryPayload`. A failed save or a power loss can leave the previous `vectors.bin` (or a short file that `Load` will reject) while the running daemon reports the new set. `Swap` also `continue`s when a vector's length is not `dims` (`internal/vectors/vectors.go:131`), so a backend that returns the wrong width silently omits those chunks and still takes this success path. The tests only `Stat` the file after a successful `FakeBackend` run.
 - Suggestion: If `Save` returns an error, leave `embedUnavailable` set (or surface the save error on status) and do not report the unsaved set as embedded. `fsync` the temp file before rename. Treat a short or wrong-width `Embed` result as a failed batch instead of dropping those rows.
+- Status: resolved
+
+### Issue 5 -- Severity: bug
+- File: internal/store/store.go:462
+- Description: Issue 3 is only half fixed. `Load` does fall back to `files.gob.prev` when `files.gob` does not match the manifest (`readSnapshot`, lines 526-531), and a `Save` that starts from a consistent `files.gob` does roll that file back if the manifest rename fails (lines 484-487). `TestLoadFallsBackToPrevPayloadAndRollsBack` only exercises those two shapes: after the fallback assertion it deletes `files.gob.prev` and writes the good payload back over `files.gob` (store_test.go:494-496) before it blocks the manifest rename. It never calls `Save` while prev is the only matching copy. That is the state a crash between the payload rename and the manifest rename leaves behind, and it is the state the next process actually saves. `Build` always `noteDirty`s and `flushSave`s (internal/daemon/daemon.go:294-295) after `Load`. `Save` then `_ = os.Remove(prev)` (line 462) before the new manifest is in place, and links or renames the current `files.gob` — the mismatched one — into the prev name (lines 466-468). A crash after that unlink, and before the new manifest rename, leaves neither name matching the manifest. If the manifest rename itself fails, the rollback at lines 485-487 puts that bad payload back as `files.gob` and drops the prev name, so the next `Load` rejects the snapshot. Small snapshots make this worse: `readSnapshot` materializes postings and closes the prev mapping, so the good bytes exist only as that directory entry. A successful healing save rewrites the snapshot from memory and hides the hole; the failure path the new rollback claims to handle does not.
+- Suggestion: If `files.gob` does not hash-match the manifest and `files.gob.prev` does, leave that prev name in place and do not link the bad payload over it. Publish the new payload, fsync the snapshot directory, then rename the manifest, and delete prev only after that rename succeeds. On the fallback path, `Load` can also replace the bad `files.gob` with the prev inode so the pair is consistent before the daemon's startup save. Extend the test to call `Save` while prev is still the sole matching payload and the manifest rename fails (directory obstruction is enough) and assert `Load` still returns the previous snapshot.
 - Status: resolved

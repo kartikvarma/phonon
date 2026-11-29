@@ -491,9 +491,11 @@ func TestLoadFallsBackToPrevPayloadAndRollsBack(t *testing.T) {
 		t.Fatalf("unexpected files from fallback: %+v", files)
 	}
 	_ = loaded.Close()
-	_ = os.Remove(filepath.Join(dir, prevPayloadName))
-	if err := os.WriteFile(filepath.Join(dir, payloadName), v1Payload, 0o600); err != nil {
-		t.Fatal(err)
+	if _, err := os.Lstat(filepath.Join(dir, prevPayloadName)); !os.IsNotExist(err) {
+		t.Fatalf("Load did not heal prev payload away (err=%v)", err)
+	}
+	if healed, err := os.ReadFile(filepath.Join(dir, payloadName)); err != nil || !bytes.Equal(healed, v1Payload) {
+		t.Fatalf("Load did not heal files.gob to v1 payload (err=%v)", err)
 	}
 
 	// Simulate manifest rename failure by placing a non-empty directory at manifest.gob:
@@ -526,6 +528,79 @@ func TestLoadFallsBackToPrevPayloadAndRollsBack(t *testing.T) {
 	reloaded := New()
 	if !reloaded.Load(dir) || len(reloaded.View().Files) != 1 || reloaded.View().Files[0].Path != "first.go" {
 		t.Fatal("Load after rollback failed")
+	}
+	_ = reloaded.Close()
+}
+
+func TestSaveKeepsPrevWhenTornAndManifestFails(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "snapshot")
+	s1 := New()
+	s1.PublishFiles([]Input{{Path: "first.go", Size: 10, Hash: bytes.Repeat([]byte{1}, 32)}})
+	if err := s1.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	v1Payload, err := os.ReadFile(filepath.Join(dir, payloadName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Manifest, err := os.ReadFile(filepath.Join(dir, manifestName))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Leave a torn state on disk: files.gob has mismatched bytes and files.gob.prev
+	// is the sole matching copy for manifest.gob.
+	dstPayload := filepath.Join(dir, payloadName)
+	prevPayload := filepath.Join(dir, prevPayloadName)
+	if err := os.Link(dstPayload, prevPayload); err != nil {
+		t.Fatal(err)
+	}
+	badTmp := filepath.Join(dir, ".bad-payload.tmp")
+	if err := os.WriteFile(badTmp, []byte("incomplete-new-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(badTmp, dstPayload); err != nil {
+		t.Fatal(err)
+	}
+
+	kept, linked, moved, err := preservePrevPayload(dir, dstPayload, prevPayload)
+	if err != nil || !kept || linked || moved {
+		t.Fatalf("preservePrevPayload = (%v, %v, %v, %v), want (true, false, false, nil)", kept, linked, moved, err)
+	}
+	if gotPrev, err := os.ReadFile(prevPayload); err != nil || !bytes.Equal(gotPrev, v1Payload) {
+		t.Fatalf("prevPayload was overwritten (err=%v)", err)
+	}
+
+	// Obstruct manifest.gob while prevPayload is still the sole matching v1 payload,
+	// then call Save without Load first.
+	manifestPath := filepath.Join(dir, manifestName)
+	if err := os.Remove(manifestPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(manifestPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(manifestPath, "keep"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s2 := New()
+	s2.PublishFiles([]Input{{Path: "second.go", Size: 20, Hash: bytes.Repeat([]byte{2}, 32)}})
+	if err := s2.Save(dir); err == nil {
+		t.Fatal("Save succeeded despite manifest directory obstruction")
+	}
+	gotPayload, err := os.ReadFile(dstPayload)
+	if err != nil || !bytes.Equal(gotPayload, v1Payload) {
+		t.Fatalf("Save did not preserve v1 payload from torn prev (err=%v)", err)
+	}
+	if err := os.RemoveAll(manifestPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, v1Manifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := New()
+	if !reloaded.Load(dir) || len(reloaded.View().Files) != 1 || reloaded.View().Files[0].Path != "first.go" {
+		t.Fatal("Load failed after Save rollback from torn prev")
 	}
 	_ = reloaded.Close()
 }
