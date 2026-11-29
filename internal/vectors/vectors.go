@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 
 	"golang.org/x/sys/unix"
 )
@@ -17,7 +18,10 @@ const (
 	headerSize = 64
 	recordSize = 60
 	version    = 1
+	maxDims    = 65536
 )
+
+func validDims(dims int) bool { return dims > 0 && dims <= maxDims && dims%8 == 0 }
 
 var magic = [8]byte{'P', 'H', 'N', 'V', 'E', 'C', 0, 1}
 
@@ -115,7 +119,7 @@ func (s *Set) Swap(u Update) *Set {
 		drop[id] = true
 		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.Sort(ids)
 	next := &Set{model: s.model, dims: s.dims, m: s.m}
 	for _, r := range s.rows {
 		if !drop[r.rec.FileID] {
@@ -134,7 +138,7 @@ func (s *Set) Swap(u Update) *Set {
 			}
 			rec := e.Record
 			rec.FileID = id
-			next.rows = append(next.rows, row{rec: rec, code: code, q: int8Bytes(q), scale: scale, half: half})
+			next.rows = append(next.rows, row{rec: rec, code: code, q: q, scale: scale, half: half})
 		}
 	}
 	next.byHash = make(map[[32]byte]int, len(next.rows))
@@ -144,11 +148,37 @@ func (s *Set) Swap(u Update) *Set {
 	return next
 }
 
-func (s *Set) stride() uint64 { return uint64(recordSize + s.dims/8 + s.dims + 4 + 2*s.dims) }
+func (s *Set) stride() uint64 {
+	d := uint64(s.dims)
+	return recordSize + d/8 + d + 4 + 2*d
+}
 
 // Save writes vectors.bin to a temp file beside path and renames it into place.
 func (s *Set) Save(path string) error {
+	if !validDims(s.dims) {
+		return fmt.Errorf("invalid dims %d", s.dims)
+	}
+	if len(s.rows) > math.MaxUint32 {
+		return fmt.Errorf("too many chunks %d", len(s.rows))
+	}
+	dir := filepath.Dir(path)
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("vectors dir is a symlink or not a directory")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	_ = unix.Close(fd)
+
 	n := uint64(len(s.rows))
+	d := uint64(s.dims)
 	buf := make([]byte, headerSize+n*s.stride())
 	copy(buf, magic[:])
 	le := binary.LittleEndian
@@ -159,7 +189,8 @@ func (s *Set) Save(path string) error {
 	le.PutUint64(buf[56:], uint64(len(buf)))
 	tab, codes, ints, halves := s.sections(n)
 	for i, r := range s.rows {
-		rec := buf[tab+uint64(i)*recordSize:]
+		ui := uint64(i)
+		rec := buf[tab+ui*recordSize:]
 		copy(rec, r.rec.Hash[:])
 		le.PutUint32(rec[32:], r.rec.FileID)
 		le.PutUint64(rec[36:], r.rec.SymbolID)
@@ -167,16 +198,13 @@ func (s *Set) Save(path string) error {
 		le.PutUint32(rec[48:], r.rec.EndLine)
 		le.PutUint32(rec[52:], r.rec.Tokens)
 		le.PutUint32(rec[56:], r.rec.Flags)
-		copy(buf[codes+uint64(i*s.dims/8):], r.code)
-		q := buf[ints+uint64(i*(s.dims+4)):]
+		copy(buf[codes+ui*(d/8):], r.code)
+		q := buf[ints+ui*(d+4):]
 		copy(q, r.q)
-		le.PutUint32(q[s.dims:], math.Float32bits(r.scale))
-		copy(buf[halves+uint64(i*2*s.dims):], r.half)
+		le.PutUint32(q[d:], math.Float32bits(r.scale))
+		copy(buf[halves+ui*2*d:], r.half)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".vectors-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".vectors-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -203,13 +231,18 @@ func (s *Set) sections(n uint64) (tab, codes, ints, halves uint64) {
 // Load maps vectors.bin read-only. It returns false when the file is missing, malformed,
 // or was written for another model or dimension.
 func Load(path, modelID string, dims int) (*Set, bool) {
-	if dims <= 0 || dims%8 != 0 {
+	if !validDims(dims) {
 		return nil, false
 	}
-	f, err := os.Open(path)
+	dir := filepath.Dir(path)
+	if info, err := os.Lstat(dir); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, false
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, false
 	}
+	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() < headerSize || info.Size() > math.MaxInt {
@@ -222,18 +255,22 @@ func Load(path, modelID string, dims int) (*Set, bool) {
 	s := New(modelID, dims)
 	le := binary.LittleEndian
 	n := uint64(le.Uint32(data[16:]))
+	stride := s.stride()
+	rem := uint64(len(data)) - headerSize
 	if !bytes.Equal(data[:8], magic[:]) || le.Uint32(data[8:]) != version ||
 		le.Uint32(data[12:]) != uint32(dims) || !bytes.Equal(data[24:56], s.model[:]) ||
-		le.Uint64(data[56:]) != uint64(len(data)) || headerSize+n*s.stride() != uint64(len(data)) {
+		le.Uint64(data[56:]) != uint64(len(data)) || rem%stride != 0 || n != rem/stride {
 		_ = unix.Munmap(data)
 		return nil, false
 	}
 	s.m = &mapping{data: data}
 	runtime.SetFinalizer(s.m, func(m *mapping) { _ = unix.Munmap(m.data) })
 	tab, codes, ints, halves := s.sections(n)
+	d := uint64(dims)
 	s.rows = make([]row, n)
 	for i := range s.rows {
-		rec := data[tab+uint64(i)*recordSize:]
+		ui := uint64(i)
+		rec := data[tab+ui*recordSize:]
 		var r Record
 		copy(r.Hash[:], rec[:32])
 		r.FileID = le.Uint32(rec[32:])
@@ -242,15 +279,15 @@ func Load(path, modelID string, dims int) (*Set, bool) {
 		r.EndLine = le.Uint32(rec[48:])
 		r.Tokens = le.Uint32(rec[52:])
 		r.Flags = le.Uint32(rec[56:])
-		c := codes + uint64(i*dims/8)
-		q := ints + uint64(i*(dims+4))
-		h := halves + uint64(i*2*dims)
+		c := codes + ui*(d/8)
+		q := ints + ui*(d+4)
+		h := halves + ui*2*d
 		s.rows[i] = row{
 			rec:   r,
-			code:  data[c : c+uint64(dims/8) : c+uint64(dims/8)],
-			q:     data[q : q+uint64(dims) : q+uint64(dims)],
-			scale: math.Float32frombits(le.Uint32(data[q+uint64(dims):])),
-			half:  data[h : h+uint64(2*dims) : h+uint64(2*dims)],
+			code:  data[c : c+d/8 : c+d/8],
+			q:     data[q : q+d : q+d],
+			scale: math.Float32frombits(le.Uint32(data[q+d:])),
+			half:  data[h : h+2*d : h+2*d],
 		}
 		s.byHash[r.Hash] = i
 	}
@@ -258,9 +295,9 @@ func Load(path, modelID string, dims int) (*Set, bool) {
 }
 
 // encode returns the 1-bit sign sketch and the symmetric int8 quantization of v.
-func encode(v []float32) (code []byte, q []int8, scale float32) {
+func encode(v []float32) (code []byte, q []byte, scale float32) {
 	code = make([]byte, (len(v)+7)/8)
-	q = make([]int8, len(v))
+	q = make([]byte, len(v))
 	var peak float32
 	for i, f := range v {
 		if f > 0 {
@@ -273,17 +310,9 @@ func encode(v []float32) (code []byte, q []int8, scale float32) {
 	}
 	scale = peak / 127
 	for i, f := range v {
-		q[i] = int8(max(-127, min(127, math.Round(float64(f/scale)))))
+		q[i] = byte(int8(max(-127, min(127, math.Round(float64(f/scale))))))
 	}
 	return code, q, scale
-}
-
-func int8Bytes(q []int8) []byte {
-	b := make([]byte, len(q))
-	for i, v := range q {
-		b[i] = byte(v)
-	}
-	return b
 }
 
 // floatToHalf converts to IEEE-754 binary16 with round-to-nearest-even.

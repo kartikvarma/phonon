@@ -153,6 +153,7 @@ Files this slice adds or edits:
 |---|---|
 | `internal/vectors/chunk.go` | `Chunks` over one file's symbols and bytes |
 | `internal/vectors/vectors.go` | `Set`, `Load`, `Save`, `Lookup`, `Swap`, fp16 and int8 encoding |
+| `internal/store/store.go` | Preserve sibling files like `vectors.bin` inside `snapshot/` during `Save` |
 | `internal/daemon/daemon.go` | Backend open, embedding pass, 750 ms watch coalescing, status |
 
 `VectorStore.Search` moves to `hybrid-pack`, the first slice that reads vectors at query time. Oversized symbols split along line windows, not child AST blocks, because the symbol table does not record child blocks.

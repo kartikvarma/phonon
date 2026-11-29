@@ -2,10 +2,13 @@ package vectors
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"math"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func vec(seed float32, dims int) []float32 {
@@ -105,8 +108,67 @@ func TestHalfAndQuantize(t *testing.T) {
 		if (code[i/8]>>(i%8)&1 == 1) != (v[i] > 0) {
 			t.Fatalf("sign bit %d", i)
 		}
-		if math.Abs(float64(float32(q[i])*scale-v[i])) > float64(scale) {
+		if math.Abs(float64(float32(int8(q[i]))*scale-v[i])) > float64(scale) {
 			t.Fatalf("int8 %d", i)
 		}
+	}
+}
+
+func TestLoadRejectsSymlinkFIFOAndHugeDims(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real.bin")
+	s := New("gemma2", 16).Swap(Update{Files: map[uint32][]Entry{1: {entry(1, "a", 1)}}})
+	if err := s.Save(realPath); err != nil {
+		t.Fatal(err)
+	}
+
+	linkPath := filepath.Join(dir, "link.bin")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Load(linkPath, "gemma2", 16); ok {
+		t.Fatal("Load followed symlinked file")
+	}
+
+	linkDir := filepath.Join(dir, "linkdir")
+	if err := os.Symlink(dir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Load(filepath.Join(linkDir, "real.bin"), "gemma2", 16); ok {
+		t.Fatal("Load followed symlinked parent directory")
+	}
+	if err := s.Save(filepath.Join(linkDir, "out.bin")); err == nil {
+		t.Fatal("Save followed symlinked parent directory")
+	}
+
+	fifoPath := filepath.Join(dir, "pipe.bin")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		_, ok := Load(fifoPath, "gemma2", 16)
+		done <- ok
+	}()
+	if ok := <-done; ok {
+		t.Fatal("Load accepted FIFO")
+	}
+
+	hugeHdr := make([]byte, headerSize)
+	copy(hugeHdr, magic[:])
+	binary.LittleEndian.PutUint32(hugeHdr[8:], version)
+	binary.LittleEndian.PutUint32(hugeHdr[12:], uint32(1<<30))
+	modelHash := sha256.Sum256([]byte("gemma2"))
+	copy(hugeHdr[24:56], modelHash[:])
+	binary.LittleEndian.PutUint64(hugeHdr[56:], headerSize)
+	hugePath := filepath.Join(dir, "huge.bin")
+	if err := os.WriteFile(hugePath, hugeHdr, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Load(hugePath, "gemma2", 1<<30); ok {
+		t.Fatal("Load accepted huge dims")
+	}
+	if err := New("gemma2", 0).Save(filepath.Join(dir, "zero.bin")); err == nil {
+		t.Fatal("Save accepted zero dims")
 	}
 }
