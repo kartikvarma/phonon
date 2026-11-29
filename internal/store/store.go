@@ -4,11 +4,14 @@ package store
 import (
 	"bytes"
 	"encoding/gob"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"sync"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -407,6 +410,28 @@ func (s *Store) Load(dir string) bool {
 	return true
 }
 
+func ensureSnapshotDir(dir string) error {
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("snapshot dir is a symlink or not a directory")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	df := os.NewFile(uintptr(fd), dir)
+	if err := df.Chmod(0o700); err != nil {
+		df.Close()
+		return err
+	}
+	return df.Close()
+}
+
 // Save writes the snapshot payload and manifest to a temporary directory inside dir
 // and renames them into place so sibling files like vectors.bin are preserved.
 func (s *Store) Save(dir string) error {
@@ -415,7 +440,7 @@ func (s *Store) Save(dir string) error {
 	savedGen := s.gen
 	s.mu.RUnlock()
 
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := ensureSnapshotDir(dir); err != nil {
 		return err
 	}
 	tmp, err := os.MkdirTemp(dir, ".snapshot-tmp-")
@@ -492,7 +517,7 @@ func readSnapshot(dir string) (*Snapshot, uint32, bool) {
 }
 
 func writeManifest(dir string, manifest diskManifest) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := ensureSnapshotDir(dir); err != nil {
 		return err
 	}
 	var body bytes.Buffer
@@ -503,7 +528,7 @@ func writeManifest(dir string, manifest diskManifest) error {
 }
 
 func writeFileSync(path string, body []byte) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}

@@ -960,6 +960,26 @@ func TestEmbeddingBatchSize(t *testing.T) {
 	}
 }
 
+func TestBuildRejectsSymlinkSnapshotDir(t *testing.T) {
+	root := t.TempDir()
+	target := t.TempDir()
+	state := filepath.Join(root, ".phonon")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(state, "snapshot")); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err == nil {
+		t.Fatal("Build accepted symlinked snapshot directory")
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("symlink target modified: entries=%v err=%v", entries, err)
+	}
+}
+
 func waitIdle(t *testing.T, d *Daemon) {
 	t.Helper()
 	d.embedRun.Lock()

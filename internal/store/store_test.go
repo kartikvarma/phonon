@@ -424,6 +424,37 @@ func TestSavePreservesSiblingFiles(t *testing.T) {
 	}
 }
 
+func TestSaveRejectsSymlinkAndUsesPrivateMode(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "snapshot")
+	s := New()
+	s.PublishFiles([]Input{{Path: "a.go", Size: 5, Hash: bytes.Repeat([]byte{7}, 32)}})
+	if err := s.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("snapshot dir mode = %v, want 0700 (err=%v)", info.Mode().Perm(), err)
+	}
+	for _, name := range []string{payloadName, manifestName} {
+		if info, err := os.Stat(filepath.Join(dir, name)); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode = %v, want 0600 (err=%v)", name, info.Mode().Perm(), err)
+		}
+	}
+
+	target := t.TempDir()
+	link := filepath.Join(parent, "snap-link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(link); err == nil {
+		t.Fatal("Save accepted symlinked snapshot dir")
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("symlink target mutated: entries=%v err=%v", entries, err)
+	}
+}
+
 func BenchmarkIncrementalWatchSwap(b *testing.B) {
 	const numFiles = 50000
 	inputs := make([]Input, numFiles)

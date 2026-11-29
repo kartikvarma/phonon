@@ -236,6 +236,11 @@ func (d *Daemon) Build(ctx context.Context) error {
 	}
 	d.setLogDir(dir)
 	d.snapDir = filepath.Join(dir, "snapshot")
+	if snapErr := ensureDir(d.snapDir); snapErr != nil {
+		d.bumpError()
+		d.once.Do(func() { close(d.ready) })
+		return snapErr
+	}
 	tLoad := time.Now()
 	loaded := d.store.Load(d.snapDir)
 	loadMs := time.Since(tLoad).Milliseconds()
@@ -1457,20 +1462,36 @@ func split(rel string) []string {
 	return out
 }
 
-func ensureStateDir(root string) (string, error) {
-	dir := filepath.Join(root, ".phonon")
+func ensureDir(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			return "", err
+			return err
 		}
 		if err := os.Mkdir(dir, 0o700); err != nil {
-			return "", err
+			return err
 		}
-		return dir, nil
+		return nil
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", fmt.Errorf(".phonon is a symlink")
+		return fmt.Errorf("%s is a symlink", filepath.Base(dir))
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), dir)
+	defer f.Close()
+	if err := f.Chmod(0o700); err != nil {
+		return err
+	}
+	return stateDirMatches(f, dir)
+}
+
+func ensureStateDir(root string) (string, error) {
+	dir := filepath.Join(root, ".phonon")
+	if err := ensureDir(dir); err != nil {
+		return "", err
 	}
 	return dir, nil
 }
@@ -1649,14 +1670,11 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 	sameSpace := cur != nil && d.vecModel == spec.ID && d.vecDims == dims
 	d.mu.Unlock()
 	if !sameSpace {
+		var ok bool
 		if vecPath != "" {
-			if loaded, ok := vectors.Load(vecPath, spec.ID, dims); ok {
-				cur = loaded
-			} else {
-				cur = vectors.New(spec.ID, dims)
-				dirty = nil
-			}
-		} else {
+			cur, ok = vectors.Load(vecPath, spec.ID, dims)
+		}
+		if !ok {
 			cur = vectors.New(spec.ID, dims)
 			dirty = nil
 		}
