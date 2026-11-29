@@ -455,6 +455,81 @@ func TestSaveRejectsSymlinkAndUsesPrivateMode(t *testing.T) {
 	}
 }
 
+func TestLoadFallsBackToPrevPayloadAndRollsBack(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "snapshot")
+	s1 := New()
+	s1.PublishFiles([]Input{{Path: "first.go", Size: 10, Hash: bytes.Repeat([]byte{1}, 32)}})
+	if err := s1.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	v1Payload, err := os.ReadFile(filepath.Join(dir, payloadName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Manifest, err := os.ReadFile(filepath.Join(dir, manifestName))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate crash between payload rename and manifest rename: files.gob is replaced by
+	// a new inode while files.gob.prev still points to the old inode matching manifest.gob.
+	if err := os.Link(filepath.Join(dir, payloadName), filepath.Join(dir, prevPayloadName)); err != nil {
+		t.Fatal(err)
+	}
+	badTmp := filepath.Join(dir, ".bad-payload.tmp")
+	if err := os.WriteFile(badTmp, []byte("incomplete-new-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(badTmp, filepath.Join(dir, payloadName)); err != nil {
+		t.Fatal(err)
+	}
+	loaded := New()
+	if !loaded.Load(dir) {
+		t.Fatal("Load failed to fall back to prev payload")
+	}
+	if files := loaded.View().Files; len(files) != 1 || files[0].Path != "first.go" {
+		t.Fatalf("unexpected files from fallback: %+v", files)
+	}
+	_ = loaded.Close()
+	_ = os.Remove(filepath.Join(dir, prevPayloadName))
+	if err := os.WriteFile(filepath.Join(dir, payloadName), v1Payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate manifest rename failure by placing a non-empty directory at manifest.gob:
+	// Save must fail and roll files.gob back to v1Payload.
+	manifestPath := filepath.Join(dir, manifestName)
+	if err := os.Remove(manifestPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(manifestPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(manifestPath, "keep"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s2 := New()
+	s2.PublishFiles([]Input{{Path: "second.go", Size: 20, Hash: bytes.Repeat([]byte{2}, 32)}})
+	if err := s2.Save(dir); err == nil {
+		t.Fatal("Save succeeded despite manifest directory obstruction")
+	}
+	gotPayload, err := os.ReadFile(filepath.Join(dir, payloadName))
+	if err != nil || !bytes.Equal(gotPayload, v1Payload) {
+		t.Fatalf("payload was not rolled back after manifest rename failure (err=%v)", err)
+	}
+	if err := os.RemoveAll(manifestPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, v1Manifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := New()
+	if !reloaded.Load(dir) || len(reloaded.View().Files) != 1 || reloaded.View().Files[0].Path != "first.go" {
+		t.Fatal("Load after rollback failed")
+	}
+	_ = reloaded.Close()
+}
+
 func BenchmarkIncrementalWatchSwap(b *testing.B) {
 	const numFiles = 50000
 	inputs := make([]Input, numFiles)

@@ -2,6 +2,7 @@ package vectors
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -37,6 +38,7 @@ type Record struct {
 }
 
 // Entry is a record with its pooled, L2-normalized vector.
+// A nil Vec in Swap reuses the encoded payload from the receiver by Record.Hash.
 type Entry struct {
 	Record
 	Vec []float32
@@ -85,6 +87,50 @@ func (s *Set) Files() int {
 	return len(seen)
 }
 
+// Has reports whether hash is in the set.
+func (s *Set) Has(hash [32]byte) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.byHash[hash]
+	return ok
+}
+
+// FileIDs returns the sorted distinct file IDs in the set.
+func (s *Set) FileIDs() []uint32 {
+	if s == nil {
+		return nil
+	}
+	seen := make(map[uint32]bool)
+	var ids []uint32
+	for _, r := range s.rows {
+		if !seen[r.rec.FileID] {
+			seen[r.rec.FileID] = true
+			ids = append(ids, r.rec.FileID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// Equal reports whether other has the same model, dimension, and encoded rows.
+func (s *Set) Equal(other *Set) bool {
+	if s == other {
+		return true
+	}
+	if s == nil || other == nil || s.model != other.model || s.dims != other.dims || len(s.rows) != len(other.rows) {
+		return false
+	}
+	for i, r := range s.rows {
+		o := other.rows[i]
+		if r.rec != o.rec || math.Float32bits(r.scale) != math.Float32bits(o.scale) ||
+			!bytes.Equal(r.code, o.code) || !bytes.Equal(r.q, o.q) || !bytes.Equal(r.half, o.half) {
+			return false
+		}
+	}
+	return true
+}
+
 // Lookup returns the fp16-decoded vector for a chunk hash.
 func (s *Set) Lookup(hash [32]byte) ([]float32, bool) {
 	i, ok := s.byHash[hash]
@@ -120,14 +166,26 @@ func (s *Set) Swap(u Update) *Set {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
-	next := &Set{model: s.model, dims: s.dims, m: s.m}
+	next := &Set{model: s.model, dims: s.dims}
+	usedBase := false
 	for _, r := range s.rows {
 		if !drop[r.rec.FileID] {
 			next.rows = append(next.rows, r)
+			usedBase = true
 		}
 	}
 	for _, id := range ids {
 		for _, e := range u.Files[id] {
+			rec := e.Record
+			rec.FileID = id
+			if len(e.Vec) == 0 {
+				if idx, ok := s.byHash[rec.Hash]; ok {
+					prev := s.rows[idx]
+					next.rows = append(next.rows, row{rec: rec, code: prev.code, q: prev.q, scale: prev.scale, half: prev.half})
+					usedBase = true
+				}
+				continue
+			}
 			if len(e.Vec) != s.dims {
 				continue
 			}
@@ -136,11 +194,15 @@ func (s *Set) Swap(u Update) *Set {
 			for j, f := range e.Vec {
 				binary.LittleEndian.PutUint16(half[2*j:], floatToHalf(f))
 			}
-			rec := e.Record
-			rec.FileID = id
 			next.rows = append(next.rows, row{rec: rec, code: code, q: q, scale: scale, half: half})
 		}
 	}
+	if usedBase {
+		next.m = s.m
+	}
+	slices.SortStableFunc(next.rows, func(a, b row) int {
+		return cmp.Compare(a.rec.FileID, b.rec.FileID)
+	})
 	next.byHash = make(map[[32]byte]int, len(next.rows))
 	for i, r := range next.rows {
 		next.byHash[r.rec.Hash] = i
@@ -210,6 +272,10 @@ func (s *Set) Save(path string) error {
 	}
 	defer os.Remove(tmp.Name())
 	if _, err := tmp.Write(buf); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return err
 	}

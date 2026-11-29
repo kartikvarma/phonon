@@ -1,6 +1,7 @@
 package vectors
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"math"
@@ -170,5 +171,44 @@ func TestLoadRejectsSymlinkFIFOAndHugeDims(t *testing.T) {
 	}
 	if err := New("gemma2", 0).Save(filepath.Join(dir, "zero.bin")); err == nil {
 		t.Fatal("Save accepted zero dims")
+	}
+}
+
+func TestSwapReusesEncodedBytesIdentically(t *testing.T) {
+	dir := t.TempDir()
+	path1 := filepath.Join(dir, "v1.bin")
+	path2 := filepath.Join(dir, "v2.bin")
+
+	// Include a tiny positive component (1e-9) that flushes to 0 in fp16 so Lookup
+	// round-tripping would flip its 1-bit sign sketch bit if re-encoded.
+	v := make([]float32, 16)
+	v[0] = 1
+	v[1] = 1e-9
+	rec := Record{Hash: sha256.Sum256([]byte("tiny")), FileID: 1, SymbolID: 11, StartLine: 1, EndLine: 4, Tokens: 7}
+	s1 := New("gemma2", 16).Swap(Update{Files: map[uint32][]Entry{1: {{Record: rec, Vec: v}}}})
+	if err := s1.Save(path1); err != nil {
+		t.Fatal(err)
+	}
+	loaded, ok := Load(path1, "gemma2", 16)
+	if !ok || !loaded.Has(rec.Hash) {
+		t.Fatalf("Load ok=%v has=%v", ok, loaded.Has(rec.Hash))
+	}
+	swapped := loaded.Swap(Update{Files: map[uint32][]Entry{1: {{Record: rec}}}})
+	if !swapped.Equal(loaded) {
+		t.Fatal("reused Swap did not preserve exact encoded row")
+	}
+	if err := swapped.Save(path2); err != nil {
+		t.Fatal(err)
+	}
+	raw1, err := os.ReadFile(path1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := os.ReadFile(path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw1, raw2) {
+		t.Fatal("re-saved unchanged set was not byte-identical")
 	}
 }

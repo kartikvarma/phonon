@@ -18,6 +18,7 @@ const (
 	snapshotVersion = 1
 	manifestName    = "manifest.gob"
 	payloadName     = "files.gob"
+	prevPayloadName = "files.gob.prev"
 )
 
 // FileRecord is one listed file. ID 0 is never assigned.
@@ -456,11 +457,38 @@ func (s *Store) Save(dir string) error {
 	if err := writeManifest(tmp, diskManifest{Version: snapshotVersion, PayloadSHA256: sum[:], Phase: view.Phase}); err != nil {
 		return err
 	}
-	if err := os.Rename(payloadPath, filepath.Join(dir, payloadName)); err != nil {
+	dstPayload := filepath.Join(dir, payloadName)
+	prevPayload := filepath.Join(dir, prevPayloadName)
+	_ = os.Remove(prevPayload)
+	linkedPrev := false
+	movedPrev := false
+	if _, statErr := os.Lstat(dstPayload); statErr == nil {
+		if err := os.Link(dstPayload, prevPayload); err == nil {
+			linkedPrev = true
+		} else if err := os.Rename(dstPayload, prevPayload); err == nil {
+			movedPrev = true
+		} else {
+			return err
+		}
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+	if err := os.Rename(payloadPath, dstPayload); err != nil {
+		if movedPrev {
+			_ = os.Rename(prevPayload, dstPayload)
+		} else if linkedPrev {
+			_ = os.Remove(prevPayload)
+		}
 		return err
 	}
 	if err := os.Rename(filepath.Join(tmp, manifestName), filepath.Join(dir, manifestName)); err != nil {
+		if linkedPrev || movedPrev {
+			_ = os.Rename(prevPayload, dstPayload)
+		}
 		return err
+	}
+	if linkedPrev || movedPrev {
+		_ = os.Remove(prevPayload)
 	}
 	if (view.base != nil && len(view.Postings) == 0) || view.TrigramCount() > materializeTrigramLimit {
 		if newBase, openErr := openMmapBase(filepath.Join(dir, payloadName), sum[:]); openErr == nil {
@@ -497,7 +525,10 @@ func readSnapshot(dir string) (*Snapshot, uint32, bool) {
 	}
 	base, err := openMmapBase(filepath.Join(dir, payloadName), manifest.PayloadSHA256)
 	if err != nil {
-		return nil, 1, false
+		base, err = openMmapBase(filepath.Join(dir, prevPayloadName), manifest.PayloadSHA256)
+		if err != nil {
+			return nil, 1, false
+		}
 	}
 	files, syms, edges, maxID, ok := base.decodeRecords()
 	if !ok {
