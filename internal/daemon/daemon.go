@@ -78,6 +78,7 @@ type Daemon struct {
 	embedQuiet       time.Duration
 	embedKick        chan struct{}
 	embedRun         sync.Mutex
+	embedFull        bool
 	embedDirty       map[uint32]bool
 	embedding        bool
 	embedUnavailable bool
@@ -1586,6 +1587,22 @@ func (d *Daemon) markEmbed(fileID uint32) {
 	}
 }
 
+func (d *Daemon) requeueEmbed(dirty map[uint32]bool) {
+	d.mu.Lock()
+	if dirty == nil {
+		d.embedFull = true
+	} else {
+		for id := range dirty {
+			d.embedDirty[id] = true
+		}
+	}
+	d.mu.Unlock()
+	select {
+	case d.embedKick <- struct{}{}:
+	default:
+	}
+}
+
 func (d *Daemon) embedLoop(ctx context.Context) {
 	var timer *time.Timer
 	var fire <-chan time.Time
@@ -1615,10 +1632,14 @@ func (d *Daemon) embedLoop(ctx context.Context) {
 			timer = nil
 			fire = nil
 			d.mu.Lock()
+			full := d.embedFull
+			d.embedFull = false
 			dirty := d.embedDirty
 			d.embedDirty = map[uint32]bool{}
 			d.mu.Unlock()
-			if len(dirty) > 0 {
+			if full {
+				d.embedPass(ctx, nil)
+			} else if len(dirty) > 0 {
 				d.embedPass(ctx, dirty)
 			}
 		}
@@ -1658,6 +1679,7 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 	}
 	if dir, err := embed.CacheDir(); err == nil {
 		if active, _ := embed.DownloadStatus(dir, spec.ID); active {
+			d.requeueEmbed(dirty)
 			return
 		}
 	}
@@ -1669,12 +1691,14 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 	cur := d.vecs
 	sameSpace := cur != nil && d.vecModel == spec.ID && d.vecDims == dims
 	d.mu.Unlock()
+	onDisk := sameSpace && vecPath != ""
 	if !sameSpace {
-		var ok bool
+		var loaded bool
 		if vecPath != "" {
-			cur, ok = vectors.Load(vecPath, spec.ID, dims)
+			cur, loaded = vectors.Load(vecPath, spec.ID, dims)
+			onDisk = loaded
 		}
-		if !ok {
+		if !loaded {
 			cur = vectors.New(spec.ID, dims)
 			dirty = nil
 		}
@@ -1691,6 +1715,11 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 		for _, f := range view.Files {
 			if f.Hash != nil {
 				targets = append(targets, f)
+			}
+		}
+		for _, id := range cur.FileIDs() {
+			if f, ok := fileByID[id]; !ok || f.Hash == nil {
+				deleted = append(deleted, id)
 			}
 		}
 	} else {
@@ -1744,8 +1773,7 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 				EndLine:   uint32(c.EndLine),
 				Tokens:    uint32(c.Tokens),
 			}
-			if vec, ok := cur.Lookup(c.Hash); ok {
-				entries[i].Vec = vec
+			if cur.Has(c.Hash) {
 				reused++
 			} else {
 				missing = append(missing, pendingItem{fileID: file.ID, idx: i, text: c.Text})
@@ -1789,11 +1817,23 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 				texts = append(texts, item.text)
 			}
 			vecs, err := backend.Embed(ctx, texts)
-			if err != nil || len(vecs) != len(batch) {
+			badWidth := -1
+			if err == nil && len(vecs) == len(batch) {
+				for _, v := range vecs {
+					if len(v) != dims {
+						badWidth = len(v)
+						break
+					}
+				}
+			}
+			if err != nil || len(vecs) != len(batch) || badWidth >= 0 {
 				if ctx.Err() == nil {
-					if err != nil {
+					switch {
+					case err != nil:
 						d.logf("WARN stage=embed err=%v", err)
-					} else {
+					case badWidth >= 0:
+						d.logf("WARN stage=embed err=bad_width got=%d want=%d", badWidth, dims)
+					default:
 						d.logf("WARN stage=embed err=short_batch got=%d want=%d", len(vecs), len(batch))
 					}
 					d.mu.Lock()
@@ -1811,15 +1851,15 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 		}
 	}
 
-	var next *vectors.Set
-	if dirty == nil {
-		next = vectors.New(spec.ID, dims).Swap(vectors.Update{Files: updatedFiles})
-	} else {
-		next = cur.Swap(vectors.Update{Files: updatedFiles, Deleted: deleted})
-	}
-	if vecPath != "" {
+	next := cur.Swap(vectors.Update{Files: updatedFiles, Deleted: deleted})
+	if vecPath != "" && (!onDisk || !next.Equal(cur)) {
 		if err := next.Save(vecPath); err != nil {
 			d.logError("vectors_save", vecPath, err)
+			d.mu.Lock()
+			d.embedding = false
+			d.embedUnavailable = true
+			d.mu.Unlock()
+			return
 		}
 	}
 	durMs := time.Since(t0).Milliseconds()
