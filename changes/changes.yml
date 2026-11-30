@@ -155,7 +155,7 @@ slices:
         status: done
         path: changes/phonon/t26-embedding-phase.md
   - id: ort-session
-    status: in_progress
+    status: done
     interfaces: [Backend]
     tasks:
       - id: t27
@@ -168,7 +168,7 @@ slices:
         path: changes/phonon/t28-model-tokenize-run.md
       - id: t29
         title: "Pinned artifact digests and archive extraction"
-        status: proposed
+        status: done
         path: changes/phonon/t29-pinned-artifacts.md
   - id: hybrid-pack
     status: proposed

@@ -162,7 +162,7 @@ Verify t24 and t25 with `go test -tags notreesitter ./internal/vectors`. t26 run
 
 ## ort-session
 
-In progress on `ort-session`. One pull request into `dev`. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "Model profiles", "Hardware runtime", and "Install setup & background prefetch".
+Implemented on `ort-session` (ready for pull request into `dev`). Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "Model profiles", "Hardware runtime", and "Install setup & background prefetch".
 
 Create the ONNX Runtime session through the `OrtApi` function table with `purego`, encode inputs with the model `tokenizer.json`, run the graph, and pool with `ModelSpec.Pool`. Pin artifact URLs and SHA-256 digests so `phonon setup` starts `phonon prefetch`.
 
