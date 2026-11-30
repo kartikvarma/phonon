@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -27,6 +28,9 @@ func ortLibName() string {
 func ortLibPath(cacheDir string) string {
 	return filepath.Join(cacheDir, "runtime", ortVersion, ortLibName())
 }
+
+// ORTLibPath returns the expected path to the cached ONNX Runtime shared library.
+func ORTLibPath(cacheDir string) string { return ortLibPath(cacheDir) }
 
 func modelFilePath(cacheDir, modelID string) (string, error) {
 	dir := filepath.Join(cacheDir, "models", modelID)
@@ -59,6 +63,7 @@ type ortSessionBackend struct {
 	closed   bool
 	spec     ModelSpec
 	provider string
+	tok      *modelTokenizer
 	api      *ortAPI
 	env      uintptr
 	memInfo  uintptr
@@ -108,8 +113,9 @@ func OpenBackend(spec ModelSpec, cacheDir string, log func(string)) (Backend, er
 		return nil, err
 	}
 	tokPath := filepath.Join(cacheDir, "models", spec.ID, "tokenizer.json")
-	if _, err := os.Stat(tokPath); err != nil {
-		return nil, fmt.Errorf("%s: %w", tokPath, err)
+	tok, err := openModelTokenizer(tokPath)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := api.statusErr("CreateEnv", api.createEnv(ortLoggingLevelError, "phonon", &env)); err != nil {
@@ -151,6 +157,7 @@ func OpenBackend(spec ModelSpec, cacheDir string, log func(string)) (Backend, er
 	return &ortSessionBackend{
 		spec:     spec,
 		provider: provider,
+		tok:      tok,
 		api:      api,
 		env:      env,
 		memInfo:  memInfo,
@@ -305,12 +312,217 @@ func (b *ortSessionBackend) Embed(ctx context.Context, inputs []string) ([][]flo
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if len(inputs) == 0 {
+		return nil, nil
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
 		return nil, fmt.Errorf("backend closed")
 	}
-	return nil, fmt.Errorf("ort embed not implemented yet")
+
+	inputIDs, attnMask, masks, seqLen := encodeBatch(b.tok, inputs, b.spec.MaxTokens)
+	batchSize := len(inputs)
+	seqShape := []int64{int64(batchSize), int64(seqLen)}
+
+	var tokenTypeIDs []int64
+	var posIDs []int64
+	var dummyKV uint32
+	var keepAlive []any
+
+	inNames := make([]*byte, len(b.inputs))
+	inVals := make([]uintptr, len(b.inputs))
+	defer func() {
+		for _, v := range inVals {
+			if v != 0 {
+				b.api.releaseValue(v)
+			}
+		}
+	}()
+
+	for i, in := range b.inputs {
+		inNames[i] = &in.cName[0]
+		var dataPtr unsafe.Pointer
+		var dataLen uintptr
+		var shape []int64
+		elemType := onnxElemInt64
+
+		switch {
+		case in.name == "input_ids":
+			shape = seqShape
+			dataPtr = unsafe.Pointer(&inputIDs[0])
+			dataLen = uintptr(len(inputIDs) * 8)
+		case in.name == "attention_mask":
+			shape = seqShape
+			dataPtr = unsafe.Pointer(&attnMask[0])
+			dataLen = uintptr(len(attnMask) * 8)
+		case in.name == "token_type_ids":
+			if tokenTypeIDs == nil {
+				tokenTypeIDs = make([]int64, len(inputIDs))
+			}
+			shape = seqShape
+			dataPtr = unsafe.Pointer(&tokenTypeIDs[0])
+			dataLen = uintptr(len(tokenTypeIDs) * 8)
+		case in.name == "position_ids":
+			if posIDs == nil {
+				posIDs = make([]int64, len(inputIDs))
+				for bi := 0; bi < batchSize; bi++ {
+					base := bi * seqLen
+					for tj := 0; tj < seqLen; tj++ {
+						posIDs[base+tj] = int64(tj)
+					}
+				}
+			}
+			shape = seqShape
+			dataPtr = unsafe.Pointer(&posIDs[0])
+			dataLen = uintptr(len(posIDs) * 8)
+		case strings.HasPrefix(in.name, "past_key_values."):
+			shape = make([]int64, len(in.dims))
+			for di, d := range in.dims {
+				if di == 0 && d < 0 {
+					shape[di] = int64(batchSize)
+				} else if d < 0 {
+					shape[di] = 0
+				} else {
+					shape[di] = d
+				}
+			}
+			elemType = in.elemType
+			if elemType == 0 {
+				elemType = onnxElemFloat
+			}
+			dataPtr = unsafe.Pointer(&dummyKV)
+			dataLen = 0
+		default:
+			return nil, fmt.Errorf("ort unsupported model input %q", in.name)
+		}
+
+		keepAlive = append(keepAlive, shape)
+		var val uintptr
+		err := b.api.statusErr("CreateTensorWithDataAsOrtValue", b.api.createTensor(
+			b.memInfo, dataPtr, dataLen, &shape[0], uintptr(len(shape)), elemType, &val,
+		))
+		if err != nil {
+			return nil, err
+		}
+		inVals[i] = val
+	}
+
+	outName := &b.output.cName[0]
+	var outVal uintptr
+	defer func() {
+		if outVal != 0 {
+			b.api.releaseValue(outVal)
+		}
+	}()
+
+	err := b.api.statusErr("Run", b.api.run(
+		b.session, 0, &inNames[0], &inVals[0], uintptr(len(inVals)), &outName, 1, &outVal,
+	))
+	runtime.KeepAlive(inputIDs)
+	runtime.KeepAlive(attnMask)
+	runtime.KeepAlive(tokenTypeIDs)
+	runtime.KeepAlive(posIDs)
+	runtime.KeepAlive(seqShape)
+	runtime.KeepAlive(inNames)
+	runtime.KeepAlive(inVals)
+	runtime.KeepAlive(outName)
+	runtime.KeepAlive(keepAlive)
+	runtime.KeepAlive(&dummyKV)
+	if err != nil {
+		return nil, err
+	}
+	if outVal == 0 {
+		return nil, fmt.Errorf("ort run returned nil output")
+	}
+
+	var shapeInfo uintptr
+	if err := b.api.statusErr("GetTensorTypeAndShape", b.api.getTensorTypeShape(outVal, &shapeInfo)); err != nil {
+		return nil, err
+	}
+	defer b.api.releaseTensorInfo(shapeInfo)
+
+	var outType int32
+	if err := b.api.statusErr("GetTensorElementType", b.api.getTensorElemType(shapeInfo, &outType)); err != nil {
+		return nil, err
+	}
+	if outType != onnxElemFloat {
+		return nil, fmt.Errorf("ort output element type %d, want float32 (%d)", outType, onnxElemFloat)
+	}
+
+	var dimsCount uintptr
+	if err := b.api.statusErr("GetDimensionsCount", b.api.getDimsCount(shapeInfo, &dimsCount)); err != nil {
+		return nil, err
+	}
+	dims := make([]int64, int(dimsCount))
+	if dimsCount > 0 {
+		if err := b.api.statusErr("GetDimensions", b.api.getDims(shapeInfo, &dims[0], dimsCount)); err != nil {
+			return nil, err
+		}
+	}
+	var elemCount uintptr
+	if err := b.api.statusErr("GetTensorShapeElementCount", b.api.getShapeElemCount(shapeInfo, &elemCount)); err != nil {
+		return nil, err
+	}
+
+	var dataPtr *float32
+	if err := b.api.statusErr("GetTensorMutableData", b.api.getTensorData(outVal, &dataPtr)); err != nil {
+		return nil, err
+	}
+	if dataPtr == nil && elemCount > 0 {
+		return nil, fmt.Errorf("ort output tensor has nil data")
+	}
+	flat := unsafe.Slice(dataPtr, int(elemCount))
+
+	return poolBatchOutput(b.spec, flat, dims, masks, batchSize, seqLen)
+}
+
+func poolBatchOutput(spec ModelSpec, flat []float32, dims []int64, masks [][]bool, batchSize, seqLen int) ([][]float32, error) {
+	width := spec.NativeDims
+	out := make([][]float32, batchSize)
+	switch len(dims) {
+	case 3:
+		if int(dims[0]) != batchSize || int(dims[1]) != seqLen || int(dims[2]) != width {
+			return nil, fmt.Errorf("ort 3D output shape %v, want [%d %d %d]", dims, batchSize, seqLen, width)
+		}
+		if len(flat) < batchSize*seqLen*width {
+			return nil, fmt.Errorf("ort output elements %d < %d", len(flat), batchSize*seqLen*width)
+		}
+		hidden := make([][]float32, seqLen)
+		for i := 0; i < batchSize; i++ {
+			base := i * seqLen * width
+			for t := 0; t < seqLen; t++ {
+				off := base + t*width
+				hidden[t] = flat[off : off+width]
+			}
+			vec, err := spec.Pool(hidden, masks[i], spec.DefaultDims)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = vec
+		}
+		return out, nil
+	case 2:
+		if int(dims[0]) != batchSize || int(dims[1]) != width {
+			return nil, fmt.Errorf("ort 2D output shape %v, want [%d %d]", dims, batchSize, width)
+		}
+		if len(flat) < batchSize*width {
+			return nil, fmt.Errorf("ort output elements %d < %d", len(flat), batchSize*width)
+		}
+		row := make([][]float32, 1)
+		for i := 0; i < batchSize; i++ {
+			off := i * width
+			row[0] = flat[off : off+width]
+			vec, err := spec.Pool(row, nil, spec.DefaultDims)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = vec
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("ort unsupported output rank %d (%v)", len(dims), dims)
+	}
 }
 
 func (b *ortSessionBackend) Close() error {

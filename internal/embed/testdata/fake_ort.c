@@ -524,7 +524,8 @@ static FakeStatus* fake_Run(FakeSession* sess, const void* run_opts,
             } else {
                 float tok = (float)(ids[idx] + 1);
                 for (int d = 0; d < D; d++) {
-                    row[d] = tok * ((float)(d + 1) / (float)D);
+                    float bump = ((d % 7) == (int)(ids[idx] % 7)) ? 3.0f : 0.0f;
+                    row[d] = (tok + bump) * ((float)(d + 1) / (float)D);
                 }
             }
         }

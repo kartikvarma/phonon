@@ -2,15 +2,15 @@
 
 - **id:** t28
 - **slice:** ort-session
-- **status:** proposed
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] `openModelTokenizer` wraps `tokens.Open` for `tokenizer.json`, parses `post_processor` (`TemplateProcessing` directly or inside `Sequence`) for `bosIDs` and `eosIDs`, resolves `padID` from `added_tokens` (`<pad>` then `<|endoftext|>`), and truncates raw tokens to preserve BOS/EOS within `maxTokens`.
-- [ ] `encodeBatch` builds right-padded `int64[B, T]` `input_ids`, `attention_mask`, and boolean masks per sequence (`T >= 1`).
-- [ ] `ortSessionBackend.Embed` constructs `OrtValue` input tensors for discovered session inputs (`input_ids`, `attention_mask`, `token_type_ids`, `position_ids`, and 0-length `past_key_values.*` KV cache tensors), calls `OrtApi.Run`, reads `float32` output tensor data (3D `last_hidden_state` or 2D `sentence_embedding`), and runs `ModelSpec.Pool` for Matryoshka truncation and L2 normalization.
-- [ ] All input/output `OrtValue` and `OrtTensorTypeAndShapeInfo` handles are released after every `Run` call, and empty batch / cancelled context / closed backend cases behave cleanly.
-- [ ] `TestDaemonEmbedRealORT` verifies `daemon.New` + `Build` with real `embed.OpenBackend` (backed by compiled `fake_ort.c`) writes valid vectors to `vectors.bin`.
+- [x] `openModelTokenizer` wraps `tokens.Open` for `tokenizer.json`, parses `post_processor` (`TemplateProcessing` directly or inside `Sequence`) for `bosIDs` and `eosIDs`, resolves `padID` from `added_tokens` (`<pad>` then `<|endoftext|>`), and truncates raw tokens to preserve BOS/EOS within `maxTokens`.
+- [x] `encodeBatch` builds right-padded `int64[B, T]` `input_ids`, `attention_mask`, and boolean masks per sequence (`T >= 1`).
+- [x] `ortSessionBackend.Embed` constructs `OrtValue` input tensors for discovered session inputs (`input_ids`, `attention_mask`, `token_type_ids`, `position_ids`, and 0-length `past_key_values.*` KV cache tensors), calls `OrtApi.Run`, reads `float32` output tensor data (3D `last_hidden_state` or 2D `sentence_embedding`), and runs `ModelSpec.Pool` for Matryoshka truncation and L2 normalization.
+- [x] All input/output `OrtValue` and `OrtTensorTypeAndShapeInfo` handles are released after every `Run` call, and empty batch / cancelled context / closed backend cases behave cleanly.
+- [x] `TestDaemonEmbedRealORT` verifies `daemon.New` + `Build` with real `embed.OpenBackend` (backed by compiled `fake_ort.c`) writes valid vectors to `vectors.bin`.
 
 ## Interfaces this task owns
 

@@ -164,7 +164,7 @@ slices:
         path: changes/phonon/t27-ort-session.md
       - id: t28
         title: "Model tokenization, ONNX Run, and pooling"
-        status: proposed
+        status: done
         path: changes/phonon/t28-model-tokenize-run.md
       - id: t29
         title: "Pinned artifact digests and archive extraction"
