@@ -139,7 +139,7 @@ slices:
         status: done
         path: changes/phonon/t23-setup-prefetch.md
   - id: vector-store
-    status: review
+    status: done
     interfaces: [Chunker, VectorStore, Daemon, QueryStatus]
     tasks:
       - id: t24

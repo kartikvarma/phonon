@@ -2,10 +2,10 @@
 
 - **id:** phonon
 - **pr_policy:** one_slice_one_pr
-- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. The next slice is `vector-store`, cut from `dev`.
+- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. The next slice is `ort-session`, cut from `dev`.
 - **design:** [docs/design.md](../../docs/design.md)
 
-The find, search, symbols, mcp, agent-install, fast-index, mmap-store, rebrand, tokens-bpe, and embed-runtime slices are merged into `dev`. embed-runtime landed in pull request #15.
+The find, search, symbols, mcp, agent-install, fast-index, mmap-store, rebrand, tokens-bpe, embed-runtime, and vector-store slices are merged into `dev`. vector-store landed in pull request #16.
 
 A slice is demonstrable from the CLI before the next slice exists. Commits inside a slice stay around five or six files. Tests are `go test ./...`. Tree-sitter tests that would download a grammar must use a fake downloader. `go test -tags notreesitter ./...` stays on the regex outline and does not open the network.
 
@@ -137,7 +137,7 @@ Verify each task with `go test -tags notreesitter ./internal/embed`. t22 also ru
 
 ## vector-store
 
-Branch `vector-store` off `dev`. One pull request into `dev`. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "AST chunking & vectors.bin" and "Indexing phase & hybrid retrieval".
+Merged into `dev` in pull request #16. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "AST chunking & vectors.bin" and "Indexing phase & hybrid retrieval".
 
 Add AST symbol chunking, content-addressed `vectors.bin` (`PHNVEC\x00\x01`) mmap store with binary/int8/fp16 payloads, model-switch invalidation, and the non-blocking `embedding` indexer phase. Tests call `FakeBackend`. `OpenBackend` still returns `session unavailable` after `Dlopen`, and artifact URL and SHA-256 pins are empty. This slice does not add an ORT session or invent those pins, so a real machine reports `Embeddings unavailable; using lexical and symbol index.` until `ort-session` lands.
 
@@ -162,7 +162,7 @@ Verify t24 and t25 with `go test -tags notreesitter ./internal/vectors`. t26 run
 
 ## ort-session
 
-Create the ONNX Runtime session through the `OrtApi` function table with `purego`, encode inputs with the model `tokenizer.json`, run the graph, and pool with `ModelSpec.Pool`. Pin artifact URLs and SHA-256 digests so `phonon setup` starts `phonon prefetch`. Tasks are not written yet.
+Next slice. Cut the branch from `dev`. One pull request into `dev`. Create the ONNX Runtime session through the `OrtApi` function table with `purego`, encode inputs with the model `tokenizer.json`, run the graph, and pool with `ModelSpec.Pool`. Pin artifact URLs and SHA-256 digests so `phonon setup` starts `phonon prefetch`. Tasks are not written yet.
 
 ## hybrid-pack
 
