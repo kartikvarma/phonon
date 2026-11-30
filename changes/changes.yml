@@ -155,9 +155,21 @@ slices:
         status: done
         path: changes/phonon/t26-embedding-phase.md
   - id: ort-session
-    status: proposed
+    status: in_progress
     interfaces: [Backend]
-    tasks: []
+    tasks:
+      - id: t27
+        title: "OrtApi purego bindings and session lifecycle"
+        status: proposed
+        path: changes/phonon/t27-ort-session.md
+      - id: t28
+        title: "Model tokenization, ONNX Run, and pooling"
+        status: proposed
+        path: changes/phonon/t28-model-tokenize-run.md
+      - id: t29
+        title: "Pinned artifact digests and archive extraction"
+        status: proposed
+        path: changes/phonon/t29-pinned-artifacts.md
   - id: hybrid-pack
     status: proposed
     interfaces: [HybridRanker, QueryPack, QuerySearch, MCPServer]
