@@ -2,15 +2,15 @@
 
 - **id:** t27
 - **slice:** ort-session
-- **status:** proposed
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] `loadORTAPI` dlopens `libonnxruntime.{dylib,so}` with `purego`, resolves `OrtGetApiBase`, calls `GetApi(17)`, and binds the required `OrtApi` function table slots (plus optional EP slots) with zero CGo or static `.a` linking.
-- [ ] `OpenBackend` locates the model (`model_quantized.onnx` or `model.onnx`) and `tokenizer.json`, creates `OrtEnv` and `OrtMemoryInfo`, probes execution providers in `providersFor` order via `selectProvider`, falls back to CPU with one log line on accelerator failure, and inspects input/output tensor metadata.
-- [ ] `DeviceInfo` reports the selected `Provider`, normalized `Accelerator` (`npu`, `gpu`, `cpu`), `ModelID`, `Dims`, and `MaxTokens`.
-- [ ] `Close` is idempotent, releases C handles in reverse order (`session`, `memInfo`, `env`), and calls `purego.Dlclose`. Any failure in `OpenBackend` cleans up all allocated C handles and closes the library.
-- [ ] `go test -tags noembed ./internal/embed` continues to build and pass without `ort_api.go`.
+- [x] `loadORTAPI` dlopens `libonnxruntime.{dylib,so}` with `purego`, resolves `OrtGetApiBase`, calls `GetApi(17)`, and binds the required `OrtApi` function table slots (plus optional EP slots) with zero CGo or static `.a` linking.
+- [x] `OpenBackend` locates the model (`model_quantized.onnx` or `model.onnx`) and `tokenizer.json`, creates `OrtEnv` and `OrtMemoryInfo`, probes execution providers in `providersFor` order via `selectProvider`, falls back to CPU with one log line on accelerator failure, and inspects input/output tensor metadata.
+- [x] `DeviceInfo` reports the selected `Provider`, normalized `Accelerator` (`npu`, `gpu`, `cpu`), `ModelID`, `Dims`, and `MaxTokens`.
+- [x] `Close` is idempotent, releases C handles in reverse order (`session`, `memInfo`, `env`), and calls `purego.Dlclose`. Any failure in `OpenBackend` cleans up all allocated C handles and closes the library.
+- [x] `go test -tags noembed ./internal/embed` continues to build and pass without `ort_api.go`.
 
 ## Interfaces this task owns
 

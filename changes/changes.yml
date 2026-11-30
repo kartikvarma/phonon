@@ -160,7 +160,7 @@ slices:
     tasks:
       - id: t27
         title: "OrtApi purego bindings and session lifecycle"
-        status: proposed
+        status: done
         path: changes/phonon/t27-ort-session.md
       - id: t28
         title: "Model tokenization, ONNX Run, and pooling"
