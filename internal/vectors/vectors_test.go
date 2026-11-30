@@ -1,0 +1,214 @@
+package vectors
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"math"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func vec(seed float32, dims int) []float32 {
+	v := make([]float32, dims)
+	var sum float64
+	for i := range v {
+		v[i] = float32(math.Sin(float64(seed) + float64(i)))
+		sum += float64(v[i] * v[i])
+	}
+	for i := range v {
+		v[i] /= float32(math.Sqrt(sum))
+	}
+	return v
+}
+
+func entry(file uint32, text string, seed float32) Entry {
+	return Entry{Record: Record{Hash: sha256.Sum256([]byte(text)), FileID: file, SymbolID: uint64(file)<<32 | 1, StartLine: 3, EndLine: 9, Tokens: 42}, Vec: vec(seed, 16)}
+}
+
+func TestVectorsRoundTripAndInvalidate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vectors.bin")
+	a, b, c := entry(1, "a", 1), entry(1, "b", 2), entry(2, "c", 3)
+	empty := New("gemma2", 16)
+	s := empty.Swap(Update{Files: map[uint32][]Entry{1: {a, b}, 2: {c}}})
+	if empty.Len() != 0 || s.Len() != 3 || s.Files() != 2 {
+		t.Fatalf("len: empty=%d s=%d files=%d", empty.Len(), s.Len(), s.Files())
+	}
+	if err := s.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := Load(path, "gemma2", 16)
+	if !ok || got.Len() != 3 {
+		t.Fatalf("load ok=%v", ok)
+	}
+	for _, e := range []Entry{a, b, c} {
+		v, ok := got.Lookup(e.Hash)
+		if !ok {
+			t.Fatalf("missing %x", e.Hash[:4])
+		}
+		for i := range v {
+			if math.Abs(float64(v[i]-e.Vec[i])) > 1e-3 {
+				t.Fatalf("component %d = %v want %v", i, v[i], e.Vec[i])
+			}
+		}
+	}
+	rec, ok := got.record(c.Hash)
+	if !ok || rec != c.Record {
+		t.Fatalf("record = %+v want %+v", rec, c.Record)
+	}
+
+	// Replace file 1 with one edited chunk and delete file 2. The loaded set is unchanged.
+	d := entry(1, "d", 4)
+	next := got.Swap(Update{Files: map[uint32][]Entry{1: {a, d}}, Deleted: []uint32{2}})
+	if _, ok := next.Lookup(b.Hash); ok {
+		t.Fatal("replaced chunk survived")
+	}
+	if _, ok := next.Lookup(c.Hash); ok {
+		t.Fatal("deleted file survived")
+	}
+	if _, ok := got.Lookup(c.Hash); !ok || next.Len() != 2 {
+		t.Fatalf("swap mutated receiver or wrong len %d", next.Len())
+	}
+	if err := next.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if again, ok := Load(path, "gemma2", 16); !ok || again.Len() != 2 {
+		t.Fatal("reload after swap failed")
+	}
+
+	if _, ok := Load(path, "qwen3", 16); ok {
+		t.Fatal("model switch must invalidate")
+	}
+	if _, ok := Load(path, "gemma2", 32); ok {
+		t.Fatal("dims switch must invalidate")
+	}
+	raw, _ := os.ReadFile(path)
+	if err := os.WriteFile(path, raw[:len(raw)-1], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Load(path, "gemma2", 16); ok {
+		t.Fatal("truncated file must invalidate")
+	}
+	if _, ok := Load(filepath.Join(t.TempDir(), "missing.bin"), "gemma2", 16); ok {
+		t.Fatal("missing file must not load")
+	}
+}
+
+func TestHalfAndQuantize(t *testing.T) {
+	for _, f := range []float32{0, 1, -1, 0.5, 65504, 1e-5, -0.33333} {
+		if got := halfToFloat(floatToHalf(f)); math.Abs(float64(got-f)) > math.Abs(float64(f))*1e-3+1e-7 {
+			t.Fatalf("half(%v) = %v", f, got)
+		}
+	}
+	v := vec(5, 16)
+	code, q, scale := encode(v)
+	for i := range v {
+		if (code[i/8]>>(i%8)&1 == 1) != (v[i] > 0) {
+			t.Fatalf("sign bit %d", i)
+		}
+		if math.Abs(float64(float32(int8(q[i]))*scale-v[i])) > float64(scale) {
+			t.Fatalf("int8 %d", i)
+		}
+	}
+}
+
+func TestLoadRejectsSymlinkFIFOAndHugeDims(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real.bin")
+	s := New("gemma2", 16).Swap(Update{Files: map[uint32][]Entry{1: {entry(1, "a", 1)}}})
+	if err := s.Save(realPath); err != nil {
+		t.Fatal(err)
+	}
+
+	linkPath := filepath.Join(dir, "link.bin")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Load(linkPath, "gemma2", 16); ok {
+		t.Fatal("Load followed symlinked file")
+	}
+
+	linkDir := filepath.Join(dir, "linkdir")
+	if err := os.Symlink(dir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Load(filepath.Join(linkDir, "real.bin"), "gemma2", 16); ok {
+		t.Fatal("Load followed symlinked parent directory")
+	}
+	if err := s.Save(filepath.Join(linkDir, "out.bin")); err == nil {
+		t.Fatal("Save followed symlinked parent directory")
+	}
+
+	fifoPath := filepath.Join(dir, "pipe.bin")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		_, ok := Load(fifoPath, "gemma2", 16)
+		done <- ok
+	}()
+	if ok := <-done; ok {
+		t.Fatal("Load accepted FIFO")
+	}
+
+	hugeHdr := make([]byte, headerSize)
+	copy(hugeHdr, magic[:])
+	binary.LittleEndian.PutUint32(hugeHdr[8:], version)
+	binary.LittleEndian.PutUint32(hugeHdr[12:], uint32(1<<30))
+	modelHash := sha256.Sum256([]byte("gemma2"))
+	copy(hugeHdr[24:56], modelHash[:])
+	binary.LittleEndian.PutUint64(hugeHdr[56:], headerSize)
+	hugePath := filepath.Join(dir, "huge.bin")
+	if err := os.WriteFile(hugePath, hugeHdr, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := Load(hugePath, "gemma2", 1<<30); ok {
+		t.Fatal("Load accepted huge dims")
+	}
+	if err := New("gemma2", 0).Save(filepath.Join(dir, "zero.bin")); err == nil {
+		t.Fatal("Save accepted zero dims")
+	}
+}
+
+func TestSwapReusesEncodedBytesIdentically(t *testing.T) {
+	dir := t.TempDir()
+	path1 := filepath.Join(dir, "v1.bin")
+	path2 := filepath.Join(dir, "v2.bin")
+
+	// Include a tiny positive component (1e-9) that flushes to 0 in fp16 so Lookup
+	// round-tripping would flip its 1-bit sign sketch bit if re-encoded.
+	v := make([]float32, 16)
+	v[0] = 1
+	v[1] = 1e-9
+	rec := Record{Hash: sha256.Sum256([]byte("tiny")), FileID: 1, SymbolID: 11, StartLine: 1, EndLine: 4, Tokens: 7}
+	s1 := New("gemma2", 16).Swap(Update{Files: map[uint32][]Entry{1: {{Record: rec, Vec: v}}}})
+	if err := s1.Save(path1); err != nil {
+		t.Fatal(err)
+	}
+	loaded, ok := Load(path1, "gemma2", 16)
+	if !ok || !loaded.Has(rec.Hash) {
+		t.Fatalf("Load ok=%v has=%v", ok, loaded.Has(rec.Hash))
+	}
+	swapped := loaded.Swap(Update{Files: map[uint32][]Entry{1: {{Record: rec}}}})
+	if !swapped.Equal(loaded) {
+		t.Fatal("reused Swap did not preserve exact encoded row")
+	}
+	if err := swapped.Save(path2); err != nil {
+		t.Fatal(err)
+	}
+	raw1, err := os.ReadFile(path1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := os.ReadFile(path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw1, raw2) {
+		t.Fatal("re-saved unchanged set was not byte-identical")
+	}
+}

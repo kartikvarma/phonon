@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"phonon/internal/store"
 	"phonon/internal/symbols"
 	"phonon/internal/tokens"
+	"phonon/internal/vectors"
 )
 
 func TestMain(m *testing.M) {
@@ -744,6 +746,539 @@ func mustDaemon(t *testing.T, root string) *Daemon {
 	}
 	t.Cleanup(func() { d.bg.Wait() })
 	return d
+}
+
+// countingBackend records every input and can hold Embed until release is closed.
+type countingBackend struct {
+	embed.Backend
+	mu       sync.Mutex
+	inputs   []string
+	maxBatch int
+	release  chan struct{}
+}
+
+func (b *countingBackend) Embed(ctx context.Context, in []string) ([][]float32, error) {
+	if b.release != nil {
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	b.mu.Lock()
+	b.inputs = append(b.inputs, in...)
+	if len(in) > b.maxBatch {
+		b.maxBatch = len(in)
+	}
+	b.mu.Unlock()
+	return b.Backend.Embed(ctx, in)
+}
+
+func (b *countingBackend) take() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := b.inputs
+	b.inputs = nil
+	return out
+}
+
+func embedDaemon(t *testing.T, root string, fake *countingBackend) *Daemon {
+	t.Helper()
+	d := mustDaemon(t, root)
+	d.embedQuiet = 20 * time.Millisecond
+	d.openBackend = func(spec embed.ModelSpec) (embed.Backend, error) {
+		inner, err := embed.NewFakeBackend(spec)
+		fake.Backend = inner
+		return fake, err
+	}
+	return d
+}
+
+func TestEmbeddingPhase(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		t.Skip("noembed build")
+	}
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "")
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a.go", "package a\n\nfunc Alpha() int {\n\treturn 1\n}\n")
+	write("b.go", "package a\n\nfunc Beta() int {\n\treturn 2\n}\n")
+
+	// While the backend is held, status reports the embedding phase and symbol queries answer.
+	fake := &countingBackend{release: make(chan struct{})}
+	d := embedDaemon(t, root, fake)
+	built := make(chan error, 1)
+	go func() { built <- d.Build(t.Context()) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := d.Handle(t.Context(), query.Request{Op: "status"})
+		if st.Status.Phase == "embedding" {
+			if !strings.HasPrefix(st.Status.Message, "Symbols ready. Embeddings 0/") {
+				t.Fatalf("message %q", st.Status.Message)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("never saw embedding phase: %+v", st.Status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if def := d.Handle(t.Context(), query.Request{Op: "define", Query: "Alpha", Limit: 10}); !def.OK || len(def.Symbols) == 0 {
+		t.Fatalf("define during embedding %+v", def)
+	}
+	close(fake.release)
+	if err := <-built; err != nil {
+		t.Fatal(err)
+	}
+	st := d.Handle(t.Context(), query.Request{Op: "status"})
+	if st.Status.Phase != "ready" || st.Status.Message != "Index ready." || st.Status.FilesEmbedded != 2 || st.Status.ChunksEmbedded < 2 {
+		t.Fatalf("after pass %+v", st.Status)
+	}
+	raw, err := json.Marshal(st.Status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"filesEmbedded"`, `"chunksEmbedded"`} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Fatalf("missing %s in %s", want, raw)
+		}
+	}
+	if first := fake.take(); len(first) != st.Status.ChunksEmbedded {
+		t.Fatalf("embedded %d inputs for %d chunks", len(first), st.Status.ChunksEmbedded)
+	}
+	vecPath := filepath.Join(root, ".phonon", "snapshot", "vectors.bin")
+	if _, err := os.Stat(vecPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Editing a.go re-embeds only a.go after the quiet window.
+	write("a.go", "package a\n\nfunc Alpha() int {\n\treturn 3\n}\n")
+	d.applyPath(filepath.Join(root, "a.go"))
+	var again []string
+	for deadline := time.Now().Add(5 * time.Second); len(again) == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		again = fake.take()
+	}
+	if len(again) == 0 {
+		t.Fatal("edit was not re-embedded")
+	}
+	for _, in := range again {
+		if !strings.Contains(in, "a.go") || strings.Contains(in, "b.go") {
+			t.Fatalf("re-embedded %q", in)
+		}
+	}
+
+	// A restarted daemon reuses every chunk from vectors.bin.
+	waitIdle(t, d)
+	if vset, ok := vectors.Load(vecPath, "gemma2", 256); !ok || vset.Len() != 2 {
+		t.Fatalf("before restart vectors.Load ok=%v set=%v", ok, vset)
+	}
+	fake2 := &countingBackend{}
+	d2 := embedDaemon(t, root, fake2)
+	if err := d2.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake2.take(); len(got) != 0 {
+		logRaw, _ := os.ReadFile(filepath.Join(root, ".phonon", "daemon.log"))
+		t.Fatalf("restart re-embedded %d chunks (%q)\nlog:\n%s", len(got), got, logRaw)
+	}
+	if st := d2.Handle(t.Context(), query.Request{Op: "status"}); st.Status.FilesEmbedded != 2 {
+		t.Fatalf("restart %+v", st.Status)
+	}
+
+	// Deleting b.go drops it from vectors.bin after the quiet window.
+	if err := os.Remove(filepath.Join(root, "b.go")); err != nil {
+		t.Fatal(err)
+	}
+	d2.applyPath(filepath.Join(root, "b.go"))
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if st := d2.Handle(t.Context(), query.Request{Op: "status"}); st.Status.FilesEmbedded == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("deleted file did not leave vectors")
+		}
+	}
+	waitIdle(t, d2)
+	reloaded, ok := vectors.Load(vecPath, "gemma2", 256)
+	if !ok || reloaded.Files() != 1 {
+		t.Fatalf("reloaded ok=%v files=%d", ok, func() int {
+			if reloaded == nil {
+				return -1
+			}
+			return reloaded.Files()
+		}())
+	}
+}
+
+func TestEmbeddingBatchSize(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		t.Skip("noembed build")
+	}
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "")
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	var b strings.Builder
+	b.WriteString("package a\n\n")
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&b, "func Fn%d() int {\n", i)
+		for j := 0; j < 110; j++ {
+			fmt.Fprintf(&b, "\t// line %d\n", j)
+		}
+		fmt.Fprintf(&b, "\treturn %d\n}\n\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(root, "many.go"), []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := &countingBackend{}
+	d := embedDaemon(t, root, fake)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if st := d.Handle(t.Context(), query.Request{Op: "status"}); st.Status.ChunksEmbedded <= embedBatchSize {
+		t.Fatalf("expected > %d chunks, got %+v", embedBatchSize, st.Status)
+	}
+	fake.mu.Lock()
+	maxBatch := fake.maxBatch
+	fake.mu.Unlock()
+	if maxBatch != embedBatchSize {
+		t.Fatalf("maxBatch = %d, want %d", maxBatch, embedBatchSize)
+	}
+}
+
+func TestBuildRejectsSymlinkSnapshotDir(t *testing.T) {
+	root := t.TempDir()
+	target := t.TempDir()
+	state := filepath.Join(root, ".phonon")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(state, "snapshot")); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err == nil {
+		t.Fatal("Build accepted symlinked snapshot directory")
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("symlink target modified: entries=%v err=%v", entries, err)
+	}
+}
+
+func TestPrefetchReleaseTriggersEmbed(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		t.Skip("noembed build")
+	}
+	t.Run("unavailable_backend", func(t *testing.T) {
+		dirs := t.TempDir()
+		t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+		t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+		t.Setenv("PHONON_MODEL", "")
+		if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+			t.Fatal(err)
+		}
+		cache, err := embed.CacheDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		models := filepath.Join(cache, "models")
+		if err := os.MkdirAll(models, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		release, err := embed.HoldLock(cache, "gemma2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { release() })
+		if err := os.WriteFile(filepath.Join(models, "gemma2.progress"), []byte("40"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\nfunc A() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d := mustDaemon(t, root)
+		d.embedQuiet = 20 * time.Millisecond
+		if err := d.Build(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		st := d.Handle(t.Context(), query.Request{Op: "status"})
+		if st.Status.Message != "Index ready. Downloading gemma2 (40%)." {
+			t.Fatalf("during lock: %+v", st.Status)
+		}
+
+		release()
+		want := "Index ready. Embeddings unavailable; using lexical and symbol index."
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			st = d.Handle(t.Context(), query.Request{Op: "status"})
+			if st.Status.Message == want {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("after lock release: %+v", st.Status)
+			}
+		}
+	})
+
+	t.Run("fake_backend_and_edit_during_lock", func(t *testing.T) {
+		dirs := t.TempDir()
+		t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+		t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+		t.Setenv("PHONON_MODEL", "")
+		if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+			t.Fatal(err)
+		}
+		cache, err := embed.CacheDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(cache, "models"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		release, err := embed.HoldLock(cache, "gemma2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { release() })
+
+		root := t.TempDir()
+		aPath := filepath.Join(root, "a.go")
+		if err := os.WriteFile(aPath, []byte("package a\nfunc A() int { return 1 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fake := &countingBackend{}
+		d := embedDaemon(t, root, fake)
+		if err := d.Build(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if st := d.Handle(t.Context(), query.Request{Op: "status"}); st.Status.FilesEmbedded != 0 {
+			t.Fatalf("embedded while locked: %+v", st.Status)
+		}
+
+		release()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if st := d.Handle(t.Context(), query.Request{Op: "status"}); st.Status.FilesEmbedded == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("did not embed after lock release")
+			}
+		}
+		_ = fake.take()
+
+		release2, err := embed.HoldLock(cache, "gemma2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { release2() })
+		if err := os.WriteFile(aPath, []byte("package a\nfunc A() int { return 2 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d.applyPath(aPath)
+		time.Sleep(60 * time.Millisecond) // quiet timer fires while download lock is active
+		release2()
+
+		var got []string
+		for deadline := time.Now().Add(5 * time.Second); len(got) == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			got = fake.take()
+		}
+		if len(got) == 0 || !strings.Contains(got[0], "return 2") {
+			t.Fatalf("edit during lock not retried after release: %q", got)
+		}
+	})
+}
+
+func TestEmbeddingRestartByteIdenticalAndKeepsUnreadable(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		t.Skip("noembed build")
+	}
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "")
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	aPath := filepath.Join(root, "a.go")
+	bPath := filepath.Join(root, "b.go")
+	if err := os.WriteFile(aPath, []byte("package a\nfunc A() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bPath, []byte("package a\nfunc B() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := embedDaemon(t, root, &countingBackend{})
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	vecPath := filepath.Join(root, ".phonon", "snapshot", "vectors.bin")
+	raw1, err := os.ReadFile(vecPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace vectors.bin with a fixed sentinel on disk so any rewrite changes bytes.
+	fake2 := &countingBackend{}
+	d2 := embedDaemon(t, root, fake2)
+	if err := d2.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake2.take(); len(got) != 0 {
+		t.Fatalf("restart called Embed %d times", len(got))
+	}
+	raw2, err := os.ReadFile(vecPath)
+	if err != nil || !bytes.Equal(raw1, raw2) {
+		t.Fatalf("vectors.bin changed on clean restart (err=%v len1=%d len2=%d)", err, len(raw1), len(raw2))
+	}
+
+	if err := os.Chmod(bPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(bPath, 0o644) })
+	if f, openErr := os.Open(bPath); openErr == nil {
+		f.Close()
+		t.Skip("filesystem does not enforce chmod 0000")
+	}
+
+	fake3 := &countingBackend{}
+	d3 := embedDaemon(t, root, fake3)
+	if err := d3.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake3.take(); len(got) != 0 {
+		t.Fatalf("unreadable restart called Embed %d times", len(got))
+	}
+	if st := d3.Handle(t.Context(), query.Request{Op: "status"}); st.Status.FilesEmbedded != 2 {
+		t.Fatalf("unreadable file dropped from vectors: %+v", st.Status)
+	}
+	raw3, err := os.ReadFile(vecPath)
+	if err != nil || !bytes.Equal(raw1, raw3) {
+		t.Fatalf("vectors.bin changed when unreadable file kept (err=%v)", err)
+	}
+}
+
+type badWidthBackend struct {
+	embed.Backend
+	dims int
+}
+
+func (b *badWidthBackend) Embed(ctx context.Context, in []string) ([][]float32, error) {
+	out := make([][]float32, len(in))
+	for i := range out {
+		out[i] = make([]float32, b.dims)
+	}
+	return out, nil
+}
+
+func TestEmbeddingBadWidthAndSaveFailure(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		t.Skip("noembed build")
+	}
+	t.Run("bad_width", func(t *testing.T) {
+		dirs := t.TempDir()
+		t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+		t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+		t.Setenv("PHONON_MODEL", "")
+		if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\nfunc A() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d := mustDaemon(t, root)
+		d.openBackend = func(spec embed.ModelSpec) (embed.Backend, error) {
+			inner, err := embed.NewFakeBackend(spec)
+			return &badWidthBackend{Backend: inner, dims: spec.DefaultDims - 1}, err
+		}
+		if err := d.Build(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		st := d.Handle(t.Context(), query.Request{Op: "status"})
+		want := "Index ready. Embeddings unavailable; using lexical and symbol index."
+		if st.Status.Phase != "ready" || st.Status.Message != want || st.Status.FilesEmbedded != 0 || st.Status.ChunksEmbedded != 0 {
+			t.Fatalf("bad width status: %+v", st.Status)
+		}
+	})
+
+	t.Run("save_failure", func(t *testing.T) {
+		dirs := t.TempDir()
+		t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+		t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+		t.Setenv("PHONON_MODEL", "")
+		if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\nfunc A() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		vecDir := filepath.Join(root, ".phonon", "snapshot", "vectors.bin")
+		if err := os.MkdirAll(vecDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vecDir, "keep"), []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d := embedDaemon(t, root, &countingBackend{})
+		if err := d.Build(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		st := d.Handle(t.Context(), query.Request{Op: "status"})
+		want := "Index ready. Embeddings unavailable; using lexical and symbol index."
+		if st.Status.Phase != "ready" || st.Status.Message != want || st.Status.FilesEmbedded != 0 || st.Status.ChunksEmbedded != 0 {
+			t.Fatalf("save failure status: %+v", st.Status)
+		}
+	})
+}
+
+func waitIdle(t *testing.T, d *Daemon) {
+	t.Helper()
+	d.embedRun.Lock()
+	d.embedRun.Unlock()
+}
+
+func TestEmbeddingUnavailable(t *testing.T) {
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "")
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 256, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\nfunc A() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	st := d.Handle(t.Context(), query.Request{Op: "status"})
+	want := "Index ready. Embeddings unavailable; using lexical and symbol index."
+	if !embed.EmbeddingsEnabled() {
+		want = "Index ready."
+	}
+	if st.Status.Phase != "ready" || st.Status.Message != want {
+		t.Fatalf("%+v", st.Status)
+	}
 }
 
 func TestDaemonLogAndTelemetry(t *testing.T) {

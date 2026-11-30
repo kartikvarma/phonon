@@ -27,6 +27,7 @@ import (
 	"phonon/internal/store"
 	"phonon/internal/symbols"
 	"phonon/internal/tokens"
+	"phonon/internal/vectors"
 )
 
 const defaultWait = 30 * time.Second
@@ -71,6 +72,24 @@ type Daemon struct {
 	embedEnv   string
 	embedCfg   embed.Config
 	embedCfgOK bool
+
+	// Embedding pass state. embedRun serializes passes; the rest is under mu.
+	openBackend      func(embed.ModelSpec) (embed.Backend, error)
+	embedQuiet       time.Duration
+	embedKick        chan struct{}
+	embedRun         sync.Mutex
+	embedFull        bool
+	embedDirty       map[uint32]bool
+	embedding        bool
+	embedUnavailable bool
+	chunksDone       int
+	chunksTotal      int
+	filesEmbedded    int
+	chunksEmbedded   int
+	embedMs          int64
+	vecs             *vectors.Set
+	vecModel         string
+	vecDims          int
 }
 
 // New returns a daemon for root. Root must be a directory.
@@ -86,13 +105,24 @@ func New(root string) (*Daemon, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("root is not a directory")
 	}
-	return &Daemon{
-		root:  abs,
-		store: store.New(),
-		wait:  defaultWait,
-		ready: make(chan struct{}),
-		cache: grammar.Default(),
-	}, nil
+	d := &Daemon{
+		root:       abs,
+		store:      store.New(),
+		wait:       defaultWait,
+		ready:      make(chan struct{}),
+		cache:      grammar.Default(),
+		embedQuiet: 750 * time.Millisecond,
+		embedKick:  make(chan struct{}, 1),
+		embedDirty: map[uint32]bool{},
+	}
+	d.openBackend = func(spec embed.ModelSpec) (embed.Backend, error) {
+		dir, err := embed.CacheDir()
+		if err != nil {
+			return nil, err
+		}
+		return embed.OpenBackend(spec, dir, func(line string) { d.logf("WARN stage=embed %s", line) })
+	}
+	return d, nil
 }
 
 // Serve listens on <root>/.phonon/daemon.sock and builds the file list.
@@ -207,6 +237,11 @@ func (d *Daemon) Build(ctx context.Context) error {
 	}
 	d.setLogDir(dir)
 	d.snapDir = filepath.Join(dir, "snapshot")
+	if snapErr := ensureDir(d.snapDir); snapErr != nil {
+		d.bumpError()
+		d.once.Do(func() { close(d.ready) })
+		return snapErr
+	}
 	tLoad := time.Now()
 	loaded := d.store.Load(d.snapDir)
 	loadMs := time.Since(tLoad).Milliseconds()
@@ -275,11 +310,16 @@ func (d *Daemon) Build(ctx context.Context) error {
 	d.mu.Unlock()
 	d.logf("INFO phase=ready total_ms=%d load_ms=%d walk_ms=%d trigram_ms=%d symbol_ms=%d index_bytes=%d errors=%d",
 		loadMs+walkMs+trigramMs+symbolMs, loadMs, walkMs, trigramMs, symbolMs, indexBytes, errs)
-	d.bg.Add(1)
+	d.bg.Add(2)
 	go func() {
 		defer d.bg.Done()
 		d.watch(ctx, dirs)
 	}()
+	go func() {
+		defer d.bg.Done()
+		d.embedLoop(ctx)
+	}()
+	d.embedPass(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -614,12 +654,28 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 	}
 	msg := message(phase, indexed, listed, symbolled, toSymbol, downloading, unavailable)
 	model, accel, suffix := d.embeddingStatus()
+	d.mu.Lock()
+	embedding, embedUnavailable := d.embedding, d.embedUnavailable
+	chunksDone, chunksTotal := d.chunksDone, d.chunksTotal
+	filesEmbedded, chunksEmbedded, embedMs := d.filesEmbedded, d.chunksEmbedded, d.embedMs
+	d.mu.Unlock()
+	if model == "" {
+		filesEmbedded, chunksEmbedded, embedMs = 0, 0, 0
+	}
+	statusPhase := phase
+	if phase == "ready" && embedding {
+		statusPhase = "embedding"
+		msg = fmt.Sprintf("Symbols ready. Embeddings %d/%d.", chunksDone, chunksTotal)
+	}
+	if suffix == "" && model != "" && embedUnavailable {
+		suffix = " Embeddings unavailable; using lexical and symbol index."
+	}
 	msg += suffix
 	return query.Response{
 		OK:      true,
 		Partial: partial,
 		Status: query.Status{
-			Phase:          phase,
+			Phase:          statusPhase,
 			Message:        msg,
 			FilesListed:    listed,
 			FilesIndexed:   indexed,
@@ -633,6 +689,9 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 			SymbolMs:       symbolMs,
 			SaveMs:         saveMs,
 			IndexBytes:     indexBytes,
+			FilesEmbedded:  filesEmbedded,
+			ChunksEmbedded: chunksEmbedded,
+			EmbedMs:        embedMs,
 			Accelerator:    accel,
 			Model:          model,
 		},
@@ -744,6 +803,7 @@ func (d *Daemon) applyPath(full string) {
 			d.store.Swap(store.Update{Deleted: []uint32{id}, Phase: "symbols"})
 			d.finishPhase()
 			d.noteDirty()
+			d.markEmbed(id)
 			d.logf("INFO phase=watch path=%q action=delete", rel)
 		}
 		d.refreshCounts()
@@ -752,6 +812,7 @@ func (d *Daemon) applyPath(full string) {
 	if old, ok := d.record(rel); ok && old.Trigrammed && old.Size == file.Size && bytes.Equal(old.Hash, file.Hash) {
 		if !old.Symbolled && old.Hash != nil {
 			d.symbolOne(old)
+			d.markEmbed(old.ID)
 		}
 		return
 	}
@@ -772,8 +833,12 @@ func (d *Daemon) applyPath(full string) {
 	d.logf("INFO phase=watch path=%q action=update size=%d", rel, file.Size)
 	if rec, ok := d.record(rel); ok && rec.Hash != nil {
 		d.symbolOne(rec)
+		d.markEmbed(rec.ID)
 	} else {
 		d.finishPhase()
+		if ok {
+			d.markEmbed(rec.ID)
+		}
 	}
 	d.noteDirty()
 	d.refreshCounts()
@@ -1398,20 +1463,36 @@ func split(rel string) []string {
 	return out
 }
 
-func ensureStateDir(root string) (string, error) {
-	dir := filepath.Join(root, ".phonon")
+func ensureDir(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			return "", err
+			return err
 		}
 		if err := os.Mkdir(dir, 0o700); err != nil {
-			return "", err
+			return err
 		}
-		return dir, nil
+		return nil
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", fmt.Errorf(".phonon is a symlink")
+		return fmt.Errorf("%s is a symlink", filepath.Base(dir))
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), dir)
+	defer f.Close()
+	if err := f.Chmod(0o700); err != nil {
+		return err
+	}
+	return stateDirMatches(f, dir)
+}
+
+func ensureStateDir(root string) (string, error) {
+	dir := filepath.Join(root, ".phonon")
+	if err := ensureDir(dir); err != nil {
+		return "", err
 	}
 	return dir, nil
 }
@@ -1490,3 +1571,310 @@ func writePid(dir *os.File) error {
 }
 
 var errNotReady = errors.New("not ready")
+
+const embedBatchSize = 16
+
+func (d *Daemon) markEmbed(fileID uint32) {
+	if fileID == 0 {
+		return
+	}
+	d.mu.Lock()
+	d.embedDirty[fileID] = true
+	d.mu.Unlock()
+	select {
+	case d.embedKick <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) requeueEmbed(dirty map[uint32]bool) {
+	d.mu.Lock()
+	if dirty == nil {
+		d.embedFull = true
+	} else {
+		for id := range dirty {
+			d.embedDirty[id] = true
+		}
+	}
+	d.mu.Unlock()
+	select {
+	case d.embedKick <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) embedLoop(ctx context.Context) {
+	var timer *time.Timer
+	var fire <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-d.embedKick:
+			if timer == nil {
+				timer = time.NewTimer(d.embedQuiet)
+				fire = timer.C
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(d.embedQuiet)
+			}
+		case <-fire:
+			timer = nil
+			fire = nil
+			d.mu.Lock()
+			full := d.embedFull
+			d.embedFull = false
+			dirty := d.embedDirty
+			d.embedDirty = map[uint32]bool{}
+			d.mu.Unlock()
+			if full {
+				d.embedPass(ctx, nil)
+			} else if len(dirty) > 0 {
+				d.embedPass(ctx, dirty)
+			}
+		}
+	}
+}
+
+func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
+	d.embedRun.Lock()
+	defer d.embedRun.Unlock()
+	if ctx.Err() != nil || !embed.EmbeddingsEnabled() {
+		return
+	}
+	cfg, ok := d.cachedEmbedConfig()
+	if !ok {
+		d.mu.Lock()
+		d.embedUnavailable = false
+		d.mu.Unlock()
+		return
+	}
+	spec, err := embed.Lookup(cfg.Model)
+	if err != nil || spec.ID == "none" || spec.Pooling == "" {
+		d.mu.Lock()
+		d.embedUnavailable = false
+		d.mu.Unlock()
+		return
+	}
+	dims := spec.DefaultDims
+	if cfg.Dims > 0 && cfg.Dims <= spec.NativeDims && cfg.Dims%8 == 0 {
+		dims = cfg.Dims
+		spec.DefaultDims = dims
+	}
+	if dims <= 0 || dims%8 != 0 {
+		d.mu.Lock()
+		d.embedUnavailable = true
+		d.mu.Unlock()
+		return
+	}
+	if dir, err := embed.CacheDir(); err == nil {
+		if active, _ := embed.DownloadStatus(dir, spec.ID); active {
+			d.requeueEmbed(dirty)
+			return
+		}
+	}
+	var vecPath string
+	if d.snapDir != "" {
+		vecPath = filepath.Join(d.snapDir, "vectors.bin")
+	}
+	d.mu.Lock()
+	cur := d.vecs
+	sameSpace := cur != nil && d.vecModel == spec.ID && d.vecDims == dims
+	d.mu.Unlock()
+	onDisk := sameSpace && vecPath != ""
+	if !sameSpace {
+		var loaded bool
+		if vecPath != "" {
+			cur, loaded = vectors.Load(vecPath, spec.ID, dims)
+			onDisk = loaded
+		}
+		if !loaded {
+			cur = vectors.New(spec.ID, dims)
+			dirty = nil
+		}
+	}
+
+	view := d.store.View()
+	fileByID := make(map[uint32]store.FileRecord, len(view.Files))
+	for _, f := range view.Files {
+		fileByID[f.ID] = f
+	}
+	var targets []store.FileRecord
+	var deleted []uint32
+	if dirty == nil {
+		for _, f := range view.Files {
+			if f.Hash != nil {
+				targets = append(targets, f)
+			}
+		}
+		for _, id := range cur.FileIDs() {
+			if f, ok := fileByID[id]; !ok || f.Hash == nil {
+				deleted = append(deleted, id)
+			}
+		}
+	} else {
+		for id := range dirty {
+			if f, ok := fileByID[id]; ok && f.Hash != nil {
+				targets = append(targets, f)
+			} else {
+				deleted = append(deleted, id)
+			}
+		}
+	}
+	targetSet := make(map[uint32]bool, len(targets))
+	for _, f := range targets {
+		targetSet[f.ID] = true
+	}
+	symsByFile := make(map[uint32][]store.Symbol, len(targets))
+	for _, sym := range view.Symbols {
+		if targetSet[sym.FileID] {
+			symsByFile[sym.FileID] = append(symsByFile[sym.FileID], sym)
+		}
+	}
+
+	type pendingItem struct {
+		fileID uint32
+		idx    int
+		text   string
+	}
+	count := tokens.Default().Count
+	updatedFiles := make(map[uint32][]vectors.Entry, len(targets))
+	var missing []pendingItem
+	reused := 0
+	totalChunks := 0
+	for _, file := range targets {
+		body, readErr := index.Contents(d.root, file.Path)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
+				deleted = append(deleted, file.ID)
+			} else {
+				d.logError("embed_read", file.Path, readErr)
+			}
+			continue
+		}
+		chunks := vectors.Chunks(spec, file.ID, file.Path, body, symsByFile[file.ID], count)
+		entries := make([]vectors.Entry, len(chunks))
+		for i, c := range chunks {
+			entries[i].Record = vectors.Record{
+				Hash:      c.Hash,
+				FileID:    file.ID,
+				SymbolID:  c.SymbolID,
+				StartLine: uint32(c.StartLine),
+				EndLine:   uint32(c.EndLine),
+				Tokens:    uint32(c.Tokens),
+			}
+			if cur.Has(c.Hash) {
+				reused++
+			} else {
+				missing = append(missing, pendingItem{fileID: file.ID, idx: i, text: c.Text})
+			}
+		}
+		updatedFiles[file.ID] = entries
+		totalChunks += len(chunks)
+	}
+
+	t0 := time.Now()
+	if len(missing) > 0 {
+		backend, err := d.openBackend(spec)
+		if err != nil {
+			d.logf("WARN stage=embed err=%v", err)
+			d.mu.Lock()
+			d.embedding = false
+			d.embedUnavailable = true
+			d.mu.Unlock()
+			return
+		}
+		defer backend.Close()
+		d.mu.Lock()
+		d.embedding = true
+		d.embedUnavailable = false
+		d.chunksDone = reused
+		d.chunksTotal = totalChunks
+		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			d.embedding = false
+			d.mu.Unlock()
+		}()
+		texts := make([]string, 0, embedBatchSize)
+		for i := 0; i < len(missing); i += embedBatchSize {
+			if ctx.Err() != nil {
+				return
+			}
+			batch := missing[i:min(i+embedBatchSize, len(missing))]
+			texts = texts[:0]
+			for _, item := range batch {
+				texts = append(texts, item.text)
+			}
+			vecs, err := backend.Embed(ctx, texts)
+			badWidth := -1
+			if err == nil && len(vecs) == len(batch) {
+				for _, v := range vecs {
+					if len(v) != dims {
+						badWidth = len(v)
+						break
+					}
+				}
+			}
+			if err != nil || len(vecs) != len(batch) || badWidth >= 0 {
+				if ctx.Err() == nil {
+					switch {
+					case err != nil:
+						d.logf("WARN stage=embed err=%v", err)
+					case badWidth >= 0:
+						d.logf("WARN stage=embed err=bad_width got=%d want=%d", badWidth, dims)
+					default:
+						d.logf("WARN stage=embed err=short_batch got=%d want=%d", len(vecs), len(batch))
+					}
+					d.mu.Lock()
+					d.embedUnavailable = true
+					d.mu.Unlock()
+				}
+				return
+			}
+			for j, item := range batch {
+				updatedFiles[item.fileID][item.idx].Vec = vecs[j]
+			}
+			d.mu.Lock()
+			d.chunksDone += len(batch)
+			d.mu.Unlock()
+		}
+	}
+
+	next := cur.Swap(vectors.Update{Files: updatedFiles, Deleted: deleted})
+	if vecPath != "" && (!onDisk || !next.Equal(cur)) {
+		if err := next.Save(vecPath); err != nil {
+			d.logError("vectors_save", vecPath, err)
+			d.mu.Lock()
+			d.embedding = false
+			d.embedUnavailable = true
+			d.mu.Unlock()
+			return
+		}
+	}
+	durMs := time.Since(t0).Milliseconds()
+	d.mu.Lock()
+	d.vecs = next
+	d.vecModel = spec.ID
+	d.vecDims = dims
+	d.embedding = false
+	d.embedUnavailable = false
+	d.filesEmbedded = next.Files()
+	d.chunksEmbedded = next.Len()
+	if len(missing) > 0 {
+		d.embedMs = durMs
+	}
+	d.mu.Unlock()
+	d.logf("INFO phase=embedding duration_ms=%d files=%d chunks=%d embedded=%d reused=%d",
+		durMs, next.Files(), next.Len(), len(missing), reused)
+}
