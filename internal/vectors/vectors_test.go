@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -172,6 +173,222 @@ func TestLoadRejectsSymlinkFIFOAndHugeDims(t *testing.T) {
 	if err := New("gemma2", 0).Save(filepath.Join(dir, "zero.bin")); err == nil {
 		t.Fatal("Save accepted zero dims")
 	}
+}
+
+func TestSearch(t *testing.T) {
+	dims := 8
+	query := make([]float32, dims)
+	query[0] = 1
+
+	var none *Set
+	if hits, err := none.Search(query, 1); err != nil || hits != nil {
+		t.Fatalf("nil set: hits=%v err=%v", hits, err)
+	}
+	empty := New("gemma2", dims)
+	if hits, err := empty.Search(query, 1); err != nil || hits != nil {
+		t.Fatalf("empty: hits=%v err=%v", hits, err)
+	}
+	if hits, err := empty.Search(query, 0); err != nil || hits != nil {
+		t.Fatalf("limit: hits=%v err=%v", hits, err)
+	}
+	if hits, err := empty.Search(make([]float32, dims), 1); err != nil || hits != nil {
+		t.Fatalf("zero: hits=%v err=%v", hits, err)
+	}
+	if _, err := empty.Search(make([]float32, 4), 1); err == nil || err.Error() != "vector width 4, want 8" {
+		t.Fatalf("width: %v", err)
+	}
+
+	exact := append([]float32(nil), query...)
+	tilted := []float32{1, 0.5, 0, 0, 0, 0, 0, 0}
+	files := map[uint32][]Entry{}
+	for id := uint32(2); id <= 129; id++ {
+		files[id] = []Entry{searchEntry(id, exact)}
+	}
+	files[1] = []Entry{searchEntry(1, tilted)}
+	files[200] = []Entry{searchEntry(200, []float32{-1, 0, 0, 0, 0, 0, 0, 0})}
+	wide := New("gemma2", dims).Swap(Update{Files: files})
+	if hits, err := wide.Search(query, 0); err != nil || hits != nil {
+		t.Fatalf("zero on set: hits=%v err=%v", hits, err)
+	}
+	got, err := wide.Search(query, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 128 {
+		t.Fatalf("len %d", len(got))
+	}
+	for _, hit := range got {
+		if hit.FileID == 1 || hit.FileID == 200 {
+			t.Fatalf("coarse reject survived: file %d", hit.FileID)
+		}
+	}
+	if got[0].FileID != 2 || math.Abs(float64(got[0].Score-1)) > 1e-3 {
+		t.Fatalf("first = file %d score %v", got[0].FileID, got[0].Score)
+	}
+	one, err := wide.Search(query, 1)
+	if err != nil || len(one) != 1 || one[0].FileID != 2 {
+		t.Fatalf("limit 1: %+v err=%v", one, err)
+	}
+	if wide.Len() != 130 {
+		t.Fatal("search mutated the set")
+	}
+
+	// file 10 has the higher fp16 cosine. file 11 has the higher int8 score.
+	betterFine := unit8(0.06651312, 0.9976969)
+	betterCoarse := unit8(0.06237343, 0.9979749)
+	small := New("gemma2", dims).Swap(Update{Files: map[uint32][]Entry{
+		10: {searchEntry(10, betterFine)},
+		11: {searchEntry(11, betterCoarse)},
+	}})
+	fine := fineOrder(small, query)
+	coarse := coarseOrder(small, query)
+	if len(fine) != 2 || fine[0] == coarse[0] {
+		t.Fatalf("fixture did not separate orders fine=%v coarse=%v", fine, coarse)
+	}
+	ranked, err := small.Search(query, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ranked) != 2 || ranked[0].FileID != fine[0] || ranked[1].FileID != fine[1] {
+		t.Fatalf("order = %d,%d want %v", ranked[0].FileID, ranked[1].FileID, fine)
+	}
+	if math.Abs(float64(ranked[0].Score-fineScore(small, query, fine[0]))) > 1e-5 {
+		t.Fatalf("score %v", ranked[0].Score)
+	}
+
+	path := filepath.Join(t.TempDir(), "vectors.bin")
+	if err := small.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, ok := Load(path, "gemma2", dims)
+	if !ok {
+		t.Fatal("load")
+	}
+	if _, err := loaded.Search(query, 2); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("search mutated vectors.bin")
+	}
+}
+
+func searchEntry(file uint32, v []float32) Entry {
+	return Entry{Record: Record{
+		Hash:      sha256.Sum256([]byte{byte(file), byte(file >> 8)}),
+		FileID:    file,
+		SymbolID:  uint64(file),
+		StartLine: 1,
+		EndLine:   2,
+	}, Vec: v}
+}
+
+func unit8(a, b float32) []float32 {
+	v := []float32{a, b, 0, 0, 0, 0, 0, 0}
+	var sum float64
+	for _, f := range v {
+		sum += float64(f) * float64(f)
+	}
+	inv := float32(1 / math.Sqrt(sum))
+	for i := range v {
+		v[i] *= inv
+	}
+	return v
+}
+
+func fineOrder(s *Set, query []float32) []uint32 {
+	qv := unitQuery(query)
+	type row struct {
+		file  uint32
+		score float32
+	}
+	rows := make([]row, len(s.rows))
+	for i, r := range s.rows {
+		var dot float64
+		for j := range qv {
+			dot += float64(qv[j]) * float64(halfToFloat(binary.LittleEndian.Uint16(r.half[2*j:])))
+		}
+		rows[i] = row{r.rec.FileID, float32(dot)}
+	}
+	slices.SortFunc(rows, func(a, b row) int {
+		if a.score != b.score {
+			if a.score > b.score {
+				return -1
+			}
+			return 1
+		}
+		return int(a.file) - int(b.file)
+	})
+	out := make([]uint32, len(rows))
+	for i, r := range rows {
+		out[i] = r.file
+	}
+	return out
+}
+
+func fineScore(s *Set, query []float32, file uint32) float32 {
+	qv := unitQuery(query)
+	for _, r := range s.rows {
+		if r.rec.FileID != file {
+			continue
+		}
+		var dot float64
+		for j := range qv {
+			dot += float64(qv[j]) * float64(halfToFloat(binary.LittleEndian.Uint16(r.half[2*j:])))
+		}
+		return float32(dot)
+	}
+	return 0
+}
+
+func coarseOrder(s *Set, query []float32) []uint32 {
+	_, q, scale := encode(query)
+	type row struct {
+		file  uint32
+		score float64
+	}
+	rows := make([]row, len(s.rows))
+	for i, r := range s.rows {
+		var dot int
+		for j := range q {
+			dot += int(int8(q[j])) * int(int8(r.q[j]))
+		}
+		rows[i] = row{r.rec.FileID, float64(scale) * float64(r.scale) * float64(dot)}
+	}
+	slices.SortFunc(rows, func(a, b row) int {
+		if a.score != b.score {
+			if a.score > b.score {
+				return -1
+			}
+			return 1
+		}
+		return int(a.file) - int(b.file)
+	})
+	out := make([]uint32, len(rows))
+	for i, r := range rows {
+		out[i] = r.file
+	}
+	return out
+}
+
+func unitQuery(v []float32) []float32 {
+	out := append([]float32(nil), v...)
+	var sum float64
+	for _, f := range out {
+		sum += float64(f) * float64(f)
+	}
+	inv := float32(1 / math.Sqrt(sum))
+	for i := range out {
+		out[i] *= inv
+	}
+	return out
 }
 
 func TestSwapReusesEncodedBytesIdentically(t *testing.T) {

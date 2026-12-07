@@ -176,7 +176,7 @@ slices:
     tasks:
       - id: t30
         title: "vectors.bin coarse-to-fine search"
-        status: proposed
+        status: done
         path: changes/phonon/t30-vector-search.md
       - id: t31
         title: "RRF fusion and PageRank seeds"
