@@ -320,6 +320,9 @@ func FormatFind(resp Response, fields []string) string {
 
 // FormatSearch renders a search result. full adds pre, post, and symbol.
 func FormatSearch(resp Response, full bool, fields []string) string {
+	if semanticShape(resp) {
+		return formatSemantic(resp)
+	}
 	extra := map[string]bool{}
 	if full {
 		extra["pre"] = true
@@ -367,6 +370,31 @@ func FormatSearch(resp Response, full bool, fields []string) string {
 	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
 	b.WriteString(table("hits", cols, rows))
 	b.WriteString(list("help", []string{"Run `phonon search <query> --glob <pattern>`"}))
+	return b.String()
+}
+
+func semanticShape(resp Response) bool {
+	for _, hit := range resp.Hits {
+		if hit.Name != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func formatSemantic(resp Response) string {
+	cols := []string{"path", "line", "kind", "name"}
+	rows := make([][]string, len(resp.Hits))
+	for i, hit := range resp.Hits {
+		rows[i] = []string{hit.Path, fmt.Sprintf("%d", hit.Line), hit.Kind, hit.Name}
+	}
+	var b strings.Builder
+	b.WriteString(header(resp))
+	fmt.Fprintf(&b, "count: %d\n", len(resp.Hits))
+	fmt.Fprintf(&b, "scanned: %t\n", resp.Scanned)
+	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
+	b.WriteString(table("hits", cols, rows))
+	b.WriteString(list("help", []string{"Run `phonon search <query> --semantic`"}))
 	return b.String()
 }
 
