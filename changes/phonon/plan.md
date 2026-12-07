@@ -189,7 +189,30 @@ Verify t27 with `go test -v -race -tags notreesitter ./internal/embed` and `go t
 
 ## hybrid-pack
 
-Next slice. Cut the branch from `dev`. One pull request into `dev`. Fuse `vectors.bin` similarity, trigram/fuzzy hits, and Personalized PageRank over `calls`/`imports` edges in `phonon pack`, `phonon search --semantic`, and MCP `pack_context`. Tasks are not written yet.
+In progress on `hybrid-pack`. One pull request into `dev`. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) section "Indexing phase & hybrid retrieval" and [docs/design/08-tokens.md](../../docs/design/08-tokens.md) section "Frontier context packing".
+
+Fuse `vectors.bin` similarity, trigram and fuzzy hits, and Personalized PageRank over `calls` and `imports` in `phonon pack`, `phonon search --semantic`, and MCP `pack_context`. Tests call `FakeBackend` or search an in-memory `vectors.Set`. This slice does not download a model. `phonon tokens --format vec` stays in `latent-export`.
+
+| Task | Owns | File |
+|---|---|---|
+| t30 | `vectors.Set.Search` — int8 top pool, fp16 cosine rerank | [t30-vector-search.md](t30-vector-search.md) |
+| t31 | `HybridRanker` — RRF `k = 60`, then PageRank seeds | [t31-hybrid-ranker.md](t31-hybrid-ranker.md) |
+| t32 | `phonon pack`, `search --semantic`, MCP `pack_context` | [t32-hybrid-query.md](t32-hybrid-query.md) |
+
+Files this slice adds or edits:
+
+| Path | Responsibility |
+|---|---|
+| `internal/vectors/vectors.go` | `Search`: int8 coarse pool, fp16 cosine rerank |
+| `internal/tokens/rank.go` | `Rank`: RRF `k = 60` and `symbols.RankFiles` seeds |
+| `internal/tokens/pack.go` | Focal order comes from `Rank` |
+| `internal/daemon/daemon.go` | Query embed, `Search`, semantic search |
+| `internal/query/query.go` | `Request.Semantic` |
+| `internal/cli/cli.go` | `search --semantic` |
+| `internal/mcp/mcp.go` | `pack_context` |
+| `skills/phonon/SKILL.md` | Name `pack_context` |
+
+Verify t30 with `go test -tags notreesitter ./internal/vectors`. Verify t31 with `go test -tags notreesitter ./internal/tokens`. Verify t32 with `go test -race -tags notreesitter ./internal/tokens ./internal/daemon ./internal/cli ./internal/mcp` and `go test -tags "noembed notreesitter" ./internal/tokens ./internal/daemon ./internal/cli ./internal/mcp`. No test opens the network. t32 lands as two commits so each stays near six files.
 
 ## latent-export
 
