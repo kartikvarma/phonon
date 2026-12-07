@@ -2,14 +2,14 @@
 
 - **id:** t31
 - **slice:** hybrid-pack
-- **status:** proposed
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] `tokens.Rank(view, vecHits, lexHits, query) []RankedSymbol` fuses the two lists with reciprocal rank fusion at `k = 60`. A symbol's score is the sum of `1/(60+rank)` for each list that contains it. Rank is the 1-based index of the symbol's first row in that list. Later duplicates in the same list do not add another term.
-- [ ] Files that own a fused symbol are seeded at weight 10. A non-file symbol whose `Name` equals a whole `strings.Fields` term of `query` also seeds its file at 10. Every other file stays at 1. File scores come from `symbols.RankFiles` (damping 0.85, 20 iterations, `calls` and `imports` only).
-- [ ] The result keeps every non-file symbol that has an RRF score or a whole-term name match. Order is file PageRank descending, RRF descending, path ascending, `StartLine` ascending, then `SymbolID` ascending. A nil view returns nil. Empty hit lists and no whole-term name match return nil.
-- [ ] `Rank` does not read `vectors.bin`, call a backend, or change `Pack`.
+- [x] `tokens.Rank(view, vecHits, lexHits, query) []RankedSymbol` fuses the two lists with reciprocal rank fusion at `k = 60`. A symbol's score is the sum of `1/(60+rank)` for each list that contains it. Rank is the 1-based index of the symbol's first row in that list. Later duplicates in the same list do not add another term.
+- [x] Files that own a fused symbol are seeded at weight 10. A non-file symbol whose `Name` equals a whole `strings.Fields` term of `query` also seeds its file at 10. Every other file stays at 1. File scores come from `symbols.RankFiles` (damping 0.85, 20 iterations, `calls` and `imports` only).
+- [x] The result keeps every non-file symbol that has an RRF score or a whole-term name match. Order is file PageRank descending, RRF descending, path ascending, `StartLine` ascending, then `SymbolID` ascending. A nil view returns nil. Empty hit lists and no whole-term name match return nil.
+- [x] `Rank` does not read `vectors.bin`, call a backend, or change `Pack`.
 
 ## Interfaces this task owns
 
@@ -34,3 +34,5 @@ Lock `k = 60` with one symbol at vector rank 1 and lexical rank 2: its score is 
 ## Notes
 
 `Pack` switches to this order in t32. Until then the hand-tuned score in `pack.go` stays.
+
+Implemented on `hybrid-pack`. `TestRank` locks `1/61 + 1/62`, ignores a duplicate row and a `file` symbol, and checks the pack fixture. Verified with `go test -count=1 -tags notreesitter ./internal/tokens`.
