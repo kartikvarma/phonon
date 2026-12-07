@@ -25,6 +25,8 @@ var spawnPrefetch = embed.SpawnPrefetch
 // modelPinned reports whether the artifact table has URL and SHA-256 pins.
 var modelPinned = embed.Pinned
 
+var prefetchArtifacts = embed.Artifacts
+
 // openSetupTTY is the model prompt. Production opens /dev/tty so `curl | bash` still asks.
 var openSetupTTY = func() (io.ReadWriteCloser, error) {
 	return os.OpenFile("/dev/tty", os.O_RDWR, 0)
@@ -229,7 +231,7 @@ func runPrefetch(args []string, stdout io.Writer) int {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
 		return 1
 	}
-	if err := embed.Prefetch(context.Background(), id, cache, embed.Artifacts(id), nil); err != nil {
+	if err := embed.Prefetch(context.Background(), id, cache, prefetchArtifacts(id), nil); err != nil {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
 		return 1
 	}

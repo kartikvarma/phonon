@@ -1,6 +1,7 @@
 package embed
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -490,23 +491,147 @@ func TestPrefetchClientHasTimeouts(t *testing.T) {
 	}
 }
 
-func TestArtifactsUnpinnedOnnxData(t *testing.T) {
-	if Pinned("gemma2") || Pinned("qwen3") || Pinned("none") || Pinned("") {
-		t.Fatal("empty pins reported ready")
+func TestArtifactsPinnedAndArchive(t *testing.T) {
+	if !Pinned("gemma2") || !Pinned("qwen3") {
+		t.Fatalf("expected pinned gemma2=%v qwen3=%v", Pinned("gemma2"), Pinned("qwen3"))
 	}
-	arts := Artifacts("gemma2")
-	var names []string
-	for _, a := range arts {
-		names = append(names, a.Name)
-		if a.URL != "" || a.SHA256 != "" {
-			t.Fatalf("pin %q", a.Name)
+	if Pinned("none") || Pinned("") || Pinned("unknown") {
+		t.Fatal("invalid or disabled model reported pinned")
+	}
+	if got := artifactsFor("windows", "amd64", "gemma2"); got != nil {
+		t.Fatalf("unsupported platform got %+v", got)
+	}
+	for _, tc := range []struct {
+		goos, goarch, model, lib string
+	}{
+		{"darwin", "arm64", "gemma2", "libonnxruntime.dylib"},
+		{"darwin", "amd64", "gemma2", "libonnxruntime.dylib"},
+		{"linux", "amd64", "qwen3", "libonnxruntime.so"},
+		{"linux", "arm64", "qwen3", "libonnxruntime.so"},
+	} {
+		arts := artifactsFor(tc.goos, tc.goarch, tc.model)
+		if len(arts) == 0 || arts[0].Name != tc.lib {
+			t.Fatalf("%s/%s %s arts = %+v", tc.goos, tc.goarch, tc.model, arts)
+		}
+		for _, a := range arts {
+			if !strings.HasPrefix(a.URL, "https://") || len(a.SHA256) != 64 {
+				t.Fatalf("artifact %s bad URL/SHA: %+v", a.Name, a)
+			}
+			if a.ArchiveEntry != "" && len(a.ArchiveSHA256) != 64 {
+				t.Fatalf("artifact %s bad archive SHA: %+v", a.Name, a)
+			}
 		}
 	}
-	if !strings.Contains(strings.Join(names, ","), "model.onnx_data") {
-		t.Fatalf("names %v", names)
+	gemmaArts := Artifacts("gemma2")
+	var gemmaNames []string
+	for _, a := range gemmaArts {
+		gemmaNames = append(gemmaNames, a.Name)
 	}
-	if strings.Contains(strings.Join(names, ","), "model.onnx.data") {
-		t.Fatalf("old weights name in %v", names)
+	joined := strings.Join(gemmaNames, ",")
+	if !strings.Contains(joined, "model_quantized.onnx") || !strings.Contains(joined, "model_quantized.onnx_data") {
+		t.Fatalf("gemma names %v", gemmaNames)
+	}
+}
+
+func TestPrefetchZipExtraction(t *testing.T) {
+	dir := t.TempDir()
+	entryName := "ai/onnxruntime/native/osx-x64/libonnxruntime.dylib"
+	binData := []byte("fake-ort-dylib-binary")
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	fw, err := zw.Create(entryName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(binData); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zipBytes := zipBuf.Bytes()
+
+	sumHex := func(b []byte) string {
+		d := sha256.Sum256(b)
+		return hex.EncodeToString(d[:])
+	}
+	hits := 0
+	serveCorrupt := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if serveCorrupt {
+			w.Write([]byte("not-a-zip"))
+			return
+		}
+		w.Write(zipBytes)
+	}))
+	defer srv.Close()
+
+	art := Artifact{
+		Name:          "libonnxruntime.dylib",
+		URL:           srv.URL + "/ort.jar",
+		SHA256:        sumHex(binData),
+		ArchiveEntry:  entryName,
+		ArchiveSHA256: sumHex(zipBytes),
+	}
+	if err := Prefetch(context.Background(), "gemma2", dir, []Artifact{art}, srv.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if hits != 1 {
+		t.Fatalf("hits = %d, want 1", hits)
+	}
+	dest := filepath.Join(dir, "runtime", ortVersion, "libonnxruntime.dylib")
+	got, err := os.ReadFile(dest)
+	if err != nil || string(got) != string(binData) {
+		t.Fatalf("extracted = %q, err = %v", got, err)
+	}
+	pid := strconv.Itoa(os.Getpid())
+	for _, left := range []string{dest + ".tmp." + pid, dest + ".archive.tmp." + pid} {
+		if _, err := os.Stat(left); !os.IsNotExist(err) {
+			t.Fatalf("temp file left behind: %s", left)
+		}
+	}
+
+	// Cache hit makes no HTTP requests.
+	if err := Prefetch(context.Background(), "gemma2", dir, []Artifact{art}, srv.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if hits != 1 {
+		t.Fatalf("cache hit made request, hits = %d", hits)
+	}
+
+	// Empty ArchiveSHA256 fails before any request.
+	badMeta := art
+	badMeta.ArchiveSHA256 = ""
+	if err := Prefetch(context.Background(), "gemma2", dir, []Artifact{badMeta}, srv.Client()); err == nil || hits != 1 {
+		t.Fatalf("empty archive sha256: err=%v hits=%d", err, hits)
+	}
+
+	// Bad archive SHA-256 fails before zip parsing.
+	if err := os.Remove(dest); err != nil {
+		t.Fatal(err)
+	}
+	serveCorrupt = true
+	if err := Prefetch(context.Background(), "gemma2", dir, []Artifact{art}, srv.Client()); err == nil || !strings.Contains(err.Error(), "archive sha256 mismatch") {
+		t.Fatalf("corrupt archive err = %v", err)
+	}
+	for _, left := range []string{dest + ".tmp." + pid, dest + ".archive.tmp." + pid} {
+		if _, err := os.Stat(left); !os.IsNotExist(err) {
+			t.Fatalf("corrupt archive left temp file: %s", left)
+		}
+	}
+
+	// Bad extracted entry SHA-256 deletes temp file.
+	serveCorrupt = false
+	badEntry := art
+	badEntry.SHA256 = strings.Repeat("ab", 32)
+	if err := Prefetch(context.Background(), "gemma2", dir, []Artifact{badEntry}, srv.Client()); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("bad entry digest err = %v", err)
+	}
+	for _, left := range []string{dest + ".tmp." + pid, dest + ".archive.tmp." + pid} {
+		if _, err := os.Stat(left); !os.IsNotExist(err) {
+			t.Fatalf("bad entry digest left temp file: %s", left)
+		}
 	}
 }
 

@@ -5,8 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"phonon/internal/tokens"
@@ -102,37 +100,6 @@ func selectProvider(providers []string, open func(string) error, log func(string
 func poolHidden(spec ModelSpec, hidden [][]float32, mask []bool) ([]float32, error) {
 	return spec.Pool(hidden, mask, spec.DefaultDims)
 }
-
-type runtimeBackend struct {
-	spec     ModelSpec
-	cacheDir string
-}
-
-func (b *runtimeBackend) Info() DeviceInfo {
-	return DeviceInfo{
-		ModelID:   b.spec.ID,
-		Dims:      b.spec.DefaultDims,
-		MaxTokens: b.spec.MaxTokens,
-	}
-}
-
-func (b *runtimeBackend) Embed(ctx context.Context, inputs []string) ([][]float32, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	path := filepath.Join(b.cacheDir, "models", b.spec.ID, "tokenizer.json")
-	if _, err := os.Stat(path); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	tok, err := tokens.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	_ = encodeQueries(b.spec, tok, inputs)
-	return nil, fmt.Errorf("session unavailable")
-}
-
-func (b *runtimeBackend) Close() error { return nil }
 
 func encodeQueries(spec ModelSpec, tok tokens.Tokenizer, inputs []string) [][]uint32 {
 	out := make([][]uint32, len(inputs))

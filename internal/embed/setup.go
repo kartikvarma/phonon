@@ -1,6 +1,7 @@
 package embed
 
 import (
+	"archive/zip"
 	"bufio"
 	"context"
 	"crypto/sha256"
@@ -86,6 +87,9 @@ func Prefetch(ctx context.Context, model, cacheDir string, artifacts []Artifact,
 		}
 		if a.SHA256 == "" {
 			return fmt.Errorf("empty sha256 for %s", a.Name)
+		}
+		if a.ArchiveEntry != "" && a.ArchiveSHA256 == "" {
+			return fmt.Errorf("empty archive sha256 for %s", a.Name)
 		}
 	}
 	modelDir := filepath.Join(cacheDir, "models")
@@ -179,19 +183,37 @@ func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	tmp := dest + ".tmp." + strconv.Itoa(os.Getpid())
-	f, err := os.Create(tmp)
+	pid := strconv.Itoa(os.Getpid())
+	tmp := dest + ".tmp." + pid
+	dlPath := tmp
+	if a.ArchiveEntry != "" {
+		dlPath = dest + ".archive.tmp." + pid
+		defer os.Remove(dlPath)
+	}
+	f, err := os.Create(dlPath)
 	if err != nil {
 		return err
 	}
 	if err := copyProgress(f, resp.Body, resp.ContentLength, progressPath, base, span); err != nil {
 		f.Close()
-		os.Remove(tmp)
+		os.Remove(dlPath)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(tmp)
+		os.Remove(dlPath)
 		return err
+	}
+	if a.ArchiveEntry != "" {
+		arcSum, err := hashFile(dlPath)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(arcSum, strings.TrimSpace(a.ArchiveSHA256)) {
+			return fmt.Errorf("archive sha256 mismatch for %s", a.Name)
+		}
+		if err := extractZipEntry(dlPath, a.ArchiveEntry, tmp); err != nil {
+			return err
+		}
 	}
 	sum, err := hashFile(tmp)
 	if err != nil {
@@ -207,6 +229,39 @@ func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest
 		return err
 	}
 	return nil
+}
+
+func extractZipEntry(archivePath, entryName, destPath string) error {
+	zr, err := zip.OpenReader(archivePath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	for _, zf := range zr.File {
+		if zf.Name != entryName {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+		out, err := os.Create(destPath)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, rc); err != nil {
+			out.Close()
+			os.Remove(destPath)
+			return err
+		}
+		if err := out.Close(); err != nil {
+			os.Remove(destPath)
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("archive entry %q missing", entryName)
 }
 
 var (

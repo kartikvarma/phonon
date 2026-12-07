@@ -162,7 +162,30 @@ Verify t24 and t25 with `go test -tags notreesitter ./internal/vectors`. t26 run
 
 ## ort-session
 
-Next slice. Cut the branch from `dev`. One pull request into `dev`. Create the ONNX Runtime session through the `OrtApi` function table with `purego`, encode inputs with the model `tokenizer.json`, run the graph, and pool with `ModelSpec.Pool`. Pin artifact URLs and SHA-256 digests so `phonon setup` starts `phonon prefetch`. Tasks are not written yet.
+Implemented on `ort-session` (ready for pull request into `dev`). Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "Model profiles", "Hardware runtime", and "Install setup & background prefetch".
+
+Create the ONNX Runtime session through the `OrtApi` function table with `purego`, encode inputs with the model `tokenizer.json`, run the graph, and pool with `ModelSpec.Pool`. Pin artifact URLs and SHA-256 digests so `phonon setup` starts `phonon prefetch`.
+
+| Task | Owns | File |
+|---|---|---|
+| t27 | `OrtApi` `purego` bindings and session lifecycle | [t27-ort-session.md](t27-ort-session.md) |
+| t28 | Model tokenization, ONNX `Run`, and pooling | [t28-model-tokenize-run.md](t28-model-tokenize-run.md) |
+| t29 | Pinned artifact digests and archive extraction | [t29-pinned-artifacts.md](t29-pinned-artifacts.md) |
+
+Files this slice adds or edits:
+
+| Path | Responsibility |
+|---|---|
+| `internal/embed/ort_api.go` | `//go:build !noembed` `OrtApi` function table `purego` bindings |
+| `internal/embed/ort.go` | `OpenBackend` session creation, provider fallback, `Embed`, `Close` |
+| `internal/embed/tokenize.go` | Model `tokenizer.json` BOS/EOS/pad template wrapper and batch padding |
+| `internal/embed/backend.go` | Remove obsolete `runtimeBackend` placeholder; keep `Backend` & `FakeBackend` |
+| `internal/embed/artifacts.go` | Pinned ONNX Runtime 1.23.2, `gemma2`, and `qwen3` URLs and SHA-256 digests |
+| `internal/embed/setup.go` | Archive SHA-256 verification and ZIP extraction in `Prefetch` |
+| `internal/cli/cli.go` | `prefetchArtifacts` hook for offline CLI tests |
+| `internal/daemon/embed_ort_test.go` | End-to-end daemon build test using real `embed.OpenBackend` |
+
+Verify t27 with `go test -v -race -tags notreesitter ./internal/embed` and `go test -tags noembed ./internal/embed`. Verify t28 with `go test -v -race -tags notreesitter ./internal/embed ./internal/daemon` and `go test -tags "noembed notreesitter" ./internal/embed ./internal/daemon`. Verify t29 with `go test -count=1 -race -tags notreesitter ./...` and `go test -count=1 -tags "noembed notreesitter" ./...`. No test opens the network.
 
 ## hybrid-pack
 

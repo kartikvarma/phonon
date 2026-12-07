@@ -331,10 +331,10 @@ func TestSetupPromptsOnDevTTY(t *testing.T) {
 	if code := Run([]string{"setup"}, &out); code != 0 {
 		t.Fatalf("exit %d\n%s", code, out.String())
 	}
-	if gotModel != "" {
-		t.Fatalf("spawned %q while digests are unpinned\n%s", gotModel, out.String())
+	if gotModel != "qwen3" {
+		t.Fatalf("spawned %q, want qwen3\n%s", gotModel, out.String())
 	}
-	if !strings.Contains(out.String(), "not pinned") {
+	if strings.Contains(out.String(), "not pinned") {
 		t.Fatalf("stdout %s", out.String())
 	}
 	if cfg := readSetupConfig(t); cfg.Model != "qwen3" {
@@ -401,7 +401,7 @@ func TestSetupSpawnsAndNonTTYDefaults(t *testing.T) {
 	})
 
 	var out bytes.Buffer
-	if code := Run([]string{"setup", "--model", "gemma2"}, &out); code != 0 || gotModel != "" || !strings.Contains(out.String(), "not pinned") {
+	if code := Run([]string{"setup", "--model", "gemma2"}, &out); code != 0 || gotModel != "gemma2" || strings.Contains(out.String(), "not pinned") {
 		t.Fatalf("exit %d model %q\n%s", code, gotModel, out.String())
 	}
 	if cfg := readSetupConfig(t); cfg.Model != "gemma2" || cfg.Dims != 256 || cfg.Accelerator != "auto" {
@@ -411,7 +411,7 @@ func TestSetupSpawnsAndNonTTYDefaults(t *testing.T) {
 	gotModel = ""
 	out.Reset()
 	t.Setenv("PHONON_MODEL", "qwen3")
-	if code := Run([]string{"setup", "--yes"}, &out); code != 0 || gotModel != "" || !strings.Contains(out.String(), "not pinned") {
+	if code := Run([]string{"setup", "--yes"}, &out); code != 0 || gotModel != "qwen3" || strings.Contains(out.String(), "not pinned") {
 		t.Fatalf("yes exit %d model %q\n%s", code, gotModel, out.String())
 	}
 	if cfg := readSetupConfig(t); cfg.Model != "qwen3" {
@@ -421,7 +421,7 @@ func TestSetupSpawnsAndNonTTYDefaults(t *testing.T) {
 	gotModel = ""
 	out.Reset()
 	t.Setenv("PHONON_MODEL", "")
-	if code := Run([]string{"setup"}, &out); code != 0 || gotModel != "" || !strings.Contains(out.String(), "not pinned") {
+	if code := Run([]string{"setup"}, &out); code != 0 || gotModel != "gemma2" || strings.Contains(out.String(), "not pinned") {
 		t.Fatalf("notty exit %d model %q\n%s", code, gotModel, out.String())
 	}
 	if cfg := readSetupConfig(t); cfg.Model != "gemma2" {
@@ -438,15 +438,13 @@ func TestSetupSpawnsAndNonTTYDefaults(t *testing.T) {
 	}
 
 	prevPinned := modelPinned
-	modelPinned = func(string) bool { return true }
+	modelPinned = func(string) bool { return false }
 	t.Cleanup(func() { modelPinned = prevPinned })
 	gotModel = ""
 	out.Reset()
-	if code := Run([]string{"setup", "--model", "gemma2"}, &out); code != 0 || gotModel != "gemma2" {
-		t.Fatalf("pinned exit %d model %q\n%s", code, gotModel, out.String())
-	}
-	if strings.Contains(out.String(), "not pinned") {
-		t.Fatalf("pinned stdout %s", out.String())
+	t.Setenv("PHONON_MODEL", "")
+	if code := Run([]string{"setup", "--model", "gemma2"}, &out); code != 0 || gotModel != "" || !strings.Contains(out.String(), "not pinned") {
+		t.Fatalf("unpinned exit %d model %q\n%s", code, gotModel, out.String())
 	}
 }
 
@@ -482,6 +480,12 @@ func TestPrefetchCLI(t *testing.T) {
 	if code := Run([]string{"prefetch", "--model", "nope"}, &out); code != 2 || !strings.Contains(out.String(), "error: invalid_query") {
 		t.Fatalf("exit %d\n%s", code, out.String())
 	}
+	prevArtifacts := prefetchArtifacts
+	prefetchArtifacts = func(string) []embed.Artifact {
+		return []embed.Artifact{{Name: "tokenizer.json"}}
+	}
+	t.Cleanup(func() { prefetchArtifacts = prevArtifacts })
+
 	out.Reset()
 	if code := Run([]string{"prefetch", "--model", "gemma2"}, &out); code != 1 || !strings.Contains(out.String(), "error: io_error") || !strings.Contains(out.String(), "sha256") {
 		t.Fatalf("exit %d\n%s", code, out.String())

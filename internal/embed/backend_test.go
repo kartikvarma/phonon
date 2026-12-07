@@ -215,40 +215,6 @@ func TestPoolHiddenGemma2AndQwen3(t *testing.T) {
 	}
 }
 
-func TestRuntimeEmbedMissingTokenizer(t *testing.T) {
-	spec, err := Lookup("gemma2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	b := &runtimeBackend{spec: spec, cacheDir: dir}
-	_, err = b.Embed(context.Background(), []string{"foo"})
-	want := filepath.Join(dir, "models", "gemma2", "tokenizer.json")
-	if err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf("err = %v, want %s", err, want)
-	}
-}
-
-func TestRuntimeEmbedSessionUnavailable(t *testing.T) {
-	spec, err := Lookup("gemma2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	modelDir := filepath.Join(dir, "models", spec.ID)
-	if err := os.MkdirAll(modelDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(modelDir, "tokenizer.json"), []byte(miniTokenizer), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	b := &runtimeBackend{spec: spec, cacheDir: dir}
-	vecs, err := b.Embed(context.Background(), []string{"foo"})
-	if err == nil || vecs != nil || !strings.Contains(err.Error(), "session unavailable") {
-		t.Fatalf("vecs=%v err=%v", vecs, err)
-	}
-}
-
 func TestEncodeQueriesUsesPrefix(t *testing.T) {
 	spec, err := Lookup("gemma2")
 	if err != nil {
