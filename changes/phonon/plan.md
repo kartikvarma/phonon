@@ -2,10 +2,10 @@
 
 - **id:** phonon
 - **pr_policy:** one_slice_one_pr
-- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. The next slice is `ort-session`, cut from `dev`.
+- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. The next slice is `hybrid-pack`, cut from `dev`.
 - **design:** [docs/design.md](../../docs/design.md)
 
-The find, search, symbols, mcp, agent-install, fast-index, mmap-store, rebrand, tokens-bpe, embed-runtime, and vector-store slices are merged into `dev`. vector-store landed in pull request #16.
+The find, search, symbols, mcp, agent-install, fast-index, mmap-store, rebrand, tokens-bpe, embed-runtime, vector-store, and ort-session slices are merged into `dev`. ort-session landed in pull request #17.
 
 A slice is demonstrable from the CLI before the next slice exists. Commits inside a slice stay around five or six files. Tests are `go test ./...`. Tree-sitter tests that would download a grammar must use a fake downloader. `go test -tags notreesitter ./...` stays on the regex outline and does not open the network.
 
@@ -162,7 +162,7 @@ Verify t24 and t25 with `go test -tags notreesitter ./internal/vectors`. t26 run
 
 ## ort-session
 
-Implemented on `ort-session` (ready for pull request into `dev`). Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "Model profiles", "Hardware runtime", and "Install setup & background prefetch".
+Merged into `dev` in pull request #17. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) sections "Model profiles", "Hardware runtime", and "Install setup & background prefetch".
 
 Create the ONNX Runtime session through the `OrtApi` function table with `purego`, encode inputs with the model `tokenizer.json`, run the graph, and pool with `ModelSpec.Pool`. Pin artifact URLs and SHA-256 digests so `phonon setup` starts `phonon prefetch`.
 
@@ -189,7 +189,7 @@ Verify t27 with `go test -v -race -tags notreesitter ./internal/embed` and `go t
 
 ## hybrid-pack
 
-Fuse `vectors.bin` similarity, trigram/fuzzy hits, and Personalized PageRank over `calls`/`imports` edges in `phonon pack`, `phonon search --semantic`, and MCP `pack_context`.
+Next slice. Cut the branch from `dev`. One pull request into `dev`. Fuse `vectors.bin` similarity, trigram/fuzzy hits, and Personalized PageRank over `calls`/`imports` edges in `phonon pack`, `phonon search --semantic`, and MCP `pack_context`. Tasks are not written yet.
 
 ## latent-export
 
