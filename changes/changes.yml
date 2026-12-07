@@ -171,7 +171,7 @@ slices:
         status: done
         path: changes/phonon/t29-pinned-artifacts.md
   - id: hybrid-pack
-    status: in_progress
+    status: review
     interfaces: [HybridRanker, QueryPack, QuerySearch, MCPServer]
     tasks:
       - id: t30
@@ -184,7 +184,7 @@ slices:
         path: changes/phonon/t31-hybrid-ranker.md
       - id: t32
         title: "pack, semantic search, and pack_context"
-        status: proposed
+        status: done
         path: changes/phonon/t32-hybrid-query.md
   - id: latent-export
     status: proposed

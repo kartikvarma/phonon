@@ -55,7 +55,7 @@ func TestToolsListAndFindMatchTheCLI(t *testing.T) {
 	for _, item := range listed["result"].(map[string]any)["tools"].([]any) {
 		names = append(names, item.(map[string]any)["name"].(string))
 	}
-	if strings.Join(names, ",") != "find,search_text,define,callers,map,status" {
+	if strings.Join(names, ",") != "find,search_text,define,callers,map,status,pack_context" {
 		t.Fatalf("tools %v", names)
 	}
 
@@ -71,7 +71,19 @@ func TestToolsListAndFindMatchTheCLI(t *testing.T) {
 		t.Fatalf("%s", text)
 	}
 
-	searched := session.call(4, "tools/call", map[string]any{
+	packResp, err := query.Call(root, query.Request{Op: "pack", Query: "alpha"})
+	if err != nil || !packResp.OK {
+		t.Fatalf("pack %v %+v", err, packResp.Error)
+	}
+	packed := session.call(4, "tools/call", map[string]any{
+		"name":      "pack_context",
+		"arguments": map[string]any{"query": "alpha"},
+	})
+	if text := toolText(t, packed); text != query.FormatPack(packResp, nil) {
+		t.Fatalf("mcp\n%s\ncli\n%s", text, query.FormatPack(packResp, nil))
+	}
+
+	searched := session.call(5, "tools/call", map[string]any{
 		"name":      "search_text",
 		"arguments": map[string]any{"query": "package"},
 	})
@@ -79,7 +91,7 @@ func TestToolsListAndFindMatchTheCLI(t *testing.T) {
 		t.Fatalf("%+v", searched)
 	}
 
-	missing := session.call(5, "resources/list", map[string]any{})
+	missing := session.call(6, "resources/list", map[string]any{})
 	errObj := object(t, missing, "error")
 	if errObj["code"].(float64) != -32601 {
 		t.Fatalf("%+v", errObj)

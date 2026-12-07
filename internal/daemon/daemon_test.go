@@ -1400,6 +1400,13 @@ func TestDaemonPackAndSemanticUseVectors(t *testing.T) {
 	if !before.OK || before.Pack == nil || len(before.Pack.Focal) == 0 || before.Pack.Focal[0].Name != "Beta" {
 		t.Fatalf("lexical pack %+v", before.Pack)
 	}
+	if !embed.EmbeddingsEnabled() {
+		sem := d.Handle(t.Context(), query.Request{Op: "search", Query: "Beta", Semantic: true})
+		if !sem.OK || len(sem.Hits) == 0 || sem.Hits[0].Name != "Beta" {
+			t.Fatalf("lexical semantic %+v", sem.Hits)
+		}
+		return
+	}
 
 	spec, err := embed.Lookup("gemma2")
 	if err != nil {
