@@ -1376,6 +1376,84 @@ func TestDaemonMapUsesExactBPETokens(t *testing.T) {
 	}
 }
 
+func TestDaemonPackAndSemanticUseVectors(t *testing.T) {
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "gemma2")
+	root := filepath.Join(dirs, "repo")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := "package p\nfunc Alpha() {}\nfunc Beta() { _ = \"beta-token\" }\n"
+	if err := os.WriteFile(filepath.Join(root, "p.go"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	d.openBackend = func(spec embed.ModelSpec) (embed.Backend, error) {
+		return embed.NewFakeBackend(spec)
+	}
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := d.Handle(t.Context(), query.Request{Op: "pack", Query: "Beta"})
+	if !before.OK || before.Pack == nil || len(before.Pack.Focal) == 0 || before.Pack.Focal[0].Name != "Beta" {
+		t.Fatalf("lexical pack %+v", before.Pack)
+	}
+
+	spec, err := embed.Lookup("gemma2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := embed.NewFakeBackend(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qv, err := backend.Embed(t.Context(), []string{spec.FormatQuery("Beta")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var alpha store.Symbol
+	for _, sym := range d.store.View().Symbols {
+		if sym.Name == "Alpha" && sym.Kind == "func" {
+			alpha = sym
+		}
+	}
+	if alpha.ID == 0 {
+		t.Fatal("missing Alpha")
+	}
+	set := vectors.New(spec.ID, spec.DefaultDims).Swap(vectors.Update{Files: map[uint32][]vectors.Entry{
+		alpha.FileID: {{
+			Record: vectors.Record{
+				Hash:      sha256.Sum256([]byte("alpha")),
+				FileID:    alpha.FileID,
+				SymbolID:  alpha.ID,
+				StartLine: uint32(alpha.StartLine),
+				EndLine:   uint32(alpha.EndLine),
+			},
+			Vec: qv[0],
+		}},
+	}})
+	d.mu.Lock()
+	d.vecs = set
+	d.vecModel = spec.ID
+	d.vecDims = spec.DefaultDims
+	d.mu.Unlock()
+
+	after := d.Handle(t.Context(), query.Request{Op: "pack", Query: "Beta"})
+	if !after.OK || after.Pack == nil || len(after.Pack.Focal) == 0 || after.Pack.Focal[0].Name != "Alpha" {
+		t.Fatalf("vector pack %+v", after.Pack)
+	}
+	sem := d.Handle(t.Context(), query.Request{Op: "search", Query: "Beta", Semantic: true})
+	if !sem.OK || len(sem.Hits) == 0 || sem.Hits[0].Name != "Alpha" || sem.Hits[0].Kind != "func" {
+		t.Fatalf("semantic %+v", sem.Hits)
+	}
+	plain := d.Handle(t.Context(), query.Request{Op: "search", Query: "Beta"})
+	if !plain.OK || len(plain.Hits) == 0 || plain.Hits[0].Name != "" || plain.Hits[0].Mid != "Beta" {
+		t.Fatalf("trigram %+v", plain.Hits)
+	}
+}
+
 func TestDaemonRejectsRelativeTokenizerPath(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nfunc Hello() {}\n"), 0o644); err != nil {

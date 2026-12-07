@@ -43,6 +43,7 @@ type Request struct {
 	Focal     int    `json:"focal,omitempty"`
 	Format    string `json:"format,omitempty"`
 	DType     string `json:"dtype,omitempty"`
+	Semantic  bool   `json:"semantic,omitempty"`
 }
 
 // Ref is one symbol row for define, callers, or an ambiguous list.
@@ -59,6 +60,7 @@ type Ref struct {
 type Hit struct {
 	Path   string `json:"path"`
 	Kind   string `json:"kind,omitempty"`
+	Name   string `json:"name,omitempty"`
 	Line   int    `json:"line"`
 	Score  int    `json:"score,omitempty"`
 	Pre    string `json:"pre,omitempty"`

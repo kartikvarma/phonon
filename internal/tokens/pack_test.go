@@ -183,6 +183,17 @@ func TestPackPruneAndVectorPartial(t *testing.T) {
 	}
 }
 
+func TestPackPrefersPageRankOverVectorScore(t *testing.T) {
+	root, snap := buildPackFixture(t)
+	res := (&Packer{Tokenizer: Default()}).Pack(context.Background(), snap, []VectorHit{
+		{SymbolID: symbols.ID(3, 1), FileID: 3, Score: 0.9},
+		{SymbolID: symbols.ID(1, 1), FileID: 1, Score: 0.2},
+	}, "unrelated semantic query", PackOpts{Root: root, Budget: 512})
+	if len(res.Focal) == 0 || res.Focal[0].Name != "VerifyToken" {
+		t.Fatalf("focal %+v", res.Focal)
+	}
+}
+
 func assertExactTokens(t *testing.T, tok Tokenizer, res PackResult) {
 	t.Helper()
 	sum := 0

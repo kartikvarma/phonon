@@ -137,62 +137,18 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 		fileIDs = append(fileIDs, f.ID)
 	}
 
-	terms := queryTerms(queryStr)
-	lexQuery := longestSearchTerm(queryStr, terms)
-	lexFileHits := map[uint32]int{}
-	lexSymHits := map[uint64]int{}
-	if opts.Root != "" && view.Phase != "" && view.Phase != "walking" && lexQuery != "" {
-		res, err := search.Search(ctx, opts.Root, view, search.Opts{
-			Query:      lexQuery,
-			MaxFiles:   50,
-			MaxPerFile: 10,
-			Symbols:    view.Symbols,
-		})
-		if err == nil {
-			byPath := make(map[string]uint32, len(view.Files))
-			for _, f := range view.Files {
-				byPath[f.Path] = f.ID
-			}
-			for _, hit := range res.Hits {
-				if fid, ok := byPath[hit.Path]; ok {
-					lexFileHits[fid]++
-				}
-				if hit.SymbolID != 0 {
-					lexSymHits[hit.SymbolID]++
-				}
-			}
-		}
-	}
-
-	vecSym := make(map[uint64]float64, len(vectors))
-	vecFile := make(map[uint32]float64, len(vectors))
-	for _, vh := range vectors {
-		if vh.SymbolID != 0 && vh.Score > vecSym[vh.SymbolID] {
-			vecSym[vh.SymbolID] = vh.Score
-		}
-		fid := vh.FileID
-		if fid == 0 && vh.SymbolID != 0 {
-			fid = uint32(vh.SymbolID >> 32)
-		}
-		if fid != 0 && vh.Score > vecFile[fid] {
-			vecFile[fid] = vh.Score
-		}
-	}
-
-	seeds := make(map[uint32]float64, len(view.Files))
-	for fid := range lexFileHits {
-		seeds[fid] = 10
-	}
-	for fid := range vecFile {
-		seeds[fid] = 10
-	}
-	for _, sym := range view.Symbols {
-		if sym.Kind == "file" {
+	lexHits := lexicalHits(ctx, opts.Root, view, queryStr)
+	vecHits := make([]RankInput, 0, len(vectors))
+	for _, hit := range vectors {
+		if hit.SymbolID == 0 {
 			continue
 		}
-		if matchesAnyTerm(sym.Name, terms) {
-			seeds[sym.FileID] = 10
-		}
+		vecHits = append(vecHits, RankInput{SymbolID: hit.SymbolID, FileID: hit.FileID})
+	}
+	ranked := Rank(view, vecHits, lexHits, queryStr)
+	seeds := map[uint32]float64{}
+	for _, row := range ranked {
+		seeds[row.FileID] = 10
 	}
 	fileRank := symbols.RankFiles(view, seeds)
 
@@ -215,63 +171,17 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 	}
 
 	type scoredSym struct {
-		sym   store.Symbol
-		path  string
-		score float64
+		sym  store.Symbol
+		path string
 	}
 	var candidates []scoredSym
-	trimmedQuery := strings.TrimSpace(queryStr)
-	lowerQuery := strings.ToLower(trimmedQuery)
-	for _, sym := range view.Symbols {
-		if sym.Kind == "file" {
+	for _, row := range ranked {
+		sym, ok := byID[row.SymbolID]
+		if !ok || sym.Kind == "file" {
 			continue
 		}
-		score := fileRank[sym.FileID] * 100
-		lowerName := strings.ToLower(sym.Name)
-		if sym.Name == trimmedQuery {
-			score += 1000
-		} else if lowerName == lowerQuery {
-			score += 700
-		}
-		for _, term := range terms {
-			if lowerName == term {
-				score += 400
-			} else if strings.Contains(lowerName, term) {
-				score += 200
-			}
-		}
-		if fs, ok := fuzzy.Match(sym.Name, trimmedQuery); ok {
-			score += float64(fs)
-		}
-		if c := lexSymHits[sym.ID]; c > 0 {
-			score += 400 + float64(c*20)
-		} else if lexFileHits[sym.FileID] > 0 {
-			score += 150
-		}
-		if vs := vecSym[sym.ID]; vs > 0 {
-			score += vs * 500
-		} else if vs := vecFile[sym.FileID]; vs > 0 {
-			score += vs * 200
-		}
-		candidates = append(candidates, scoredSym{
-			sym:   sym,
-			path:  pathOf[sym.FileID],
-			score: score,
-		})
+		candidates = append(candidates, scoredSym{sym: sym, path: pathOf[sym.FileID]})
 	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].score != candidates[j].score {
-			return candidates[i].score > candidates[j].score
-		}
-		if candidates[i].path != candidates[j].path {
-			return candidates[i].path < candidates[j].path
-		}
-		if candidates[i].sym.StartLine != candidates[j].sym.StartLine {
-			return candidates[i].sym.StartLine < candidates[j].sym.StartLine
-		}
-		return candidates[i].sym.ID < candidates[j].sym.ID
-	})
 
 	fileLinesCache := map[string][]string{}
 	readLines := func(rel string) []string {
@@ -753,6 +663,71 @@ func truncateToTokens(tok Tokenizer, text string, maxTokens int) string {
 	return s
 }
 
+func lexicalHits(ctx context.Context, root string, view *store.Snapshot, queryStr string) []RankInput {
+	var hits []RankInput
+	seen := map[uint64]bool{}
+	if root != "" && view.Phase != "" && view.Phase != "walking" {
+		if lexQuery := longestSearchTerm(queryStr, queryTerms(queryStr)); lexQuery != "" {
+			res, err := search.Search(ctx, root, view, search.Opts{
+				Query:      lexQuery,
+				MaxFiles:   50,
+				MaxPerFile: 10,
+				Symbols:    view.Symbols,
+			})
+			if err == nil {
+				byPath := make(map[string]uint32, len(view.Files))
+				for _, file := range view.Files {
+					byPath[file.Path] = file.ID
+				}
+				for _, hit := range res.Hits {
+					if hit.SymbolID == 0 || seen[hit.SymbolID] {
+						continue
+					}
+					seen[hit.SymbolID] = true
+					hits = append(hits, RankInput{SymbolID: hit.SymbolID, FileID: byPath[hit.Path]})
+				}
+			}
+		}
+	}
+	type extra struct {
+		sym   store.Symbol
+		score int
+		path  string
+	}
+	pathOf := make(map[uint32]string, len(view.Files))
+	for _, file := range view.Files {
+		pathOf[file.ID] = file.Path
+	}
+	trimmed := strings.TrimSpace(queryStr)
+	var rows []extra
+	for _, sym := range view.Symbols {
+		if sym.Kind == "file" || seen[sym.ID] {
+			continue
+		}
+		score, ok := fuzzy.Match(sym.Name, trimmed)
+		if !ok {
+			continue
+		}
+		rows = append(rows, extra{sym, score, pathOf[sym.FileID]})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].score != rows[j].score {
+			return rows[i].score > rows[j].score
+		}
+		if rows[i].path != rows[j].path {
+			return rows[i].path < rows[j].path
+		}
+		if rows[i].sym.StartLine != rows[j].sym.StartLine {
+			return rows[i].sym.StartLine < rows[j].sym.StartLine
+		}
+		return rows[i].sym.ID < rows[j].sym.ID
+	})
+	for _, row := range rows {
+		hits = append(hits, RankInput{SymbolID: row.sym.ID, FileID: row.sym.FileID})
+	}
+	return hits
+}
+
 func queryTerms(q string) []string {
 	parts := strings.FieldsFunc(strings.ToLower(q), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
@@ -784,17 +759,4 @@ func longestSearchTerm(raw string, terms []string) string {
 		return trimmed
 	}
 	return best
-}
-
-func matchesAnyTerm(name string, terms []string) bool {
-	if len(terms) == 0 {
-		return false
-	}
-	lower := strings.ToLower(name)
-	for _, t := range terms {
-		if lower == t || strings.Contains(lower, t) {
-			return true
-		}
-	}
-	return false
 }

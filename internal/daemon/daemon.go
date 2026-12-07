@@ -483,6 +483,9 @@ func (d *Daemon) search(ctx context.Context, req query.Request) query.Response {
 		}
 		return d.fail("cancelled", "request cancelled")
 	}
+	if req.Semantic {
+		return d.semanticSearch(ctx, req)
+	}
 	view := d.store.View()
 	result, err := search.Search(ctx, d.root, view, search.Opts{
 		Query:         req.Query,
@@ -514,6 +517,121 @@ func (d *Daemon) search(ctx context.Context, req query.Request) query.Response {
 	resp.Truncated = result.Truncated
 	resp.Hits = hits
 	return resp
+}
+
+func (d *Daemon) semanticSearch(ctx context.Context, req query.Request) query.Response {
+	view := d.store.View()
+	result, err := search.Search(ctx, d.root, view, search.Opts{
+		Query:         req.Query,
+		Regex:         req.Regex,
+		CaseSensitive: req.Case,
+		Word:          req.Word,
+		Glob:          req.Glob,
+		MaxFiles:      req.Limit,
+		MaxPerFile:    req.PerFile,
+		Symbols:       view.Symbols,
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return d.fail("cancelled", "request cancelled")
+		}
+		return d.fail("invalid_query", err.Error())
+	}
+	byPath := make(map[string]uint32, len(view.Files))
+	pathOf := make(map[uint32]string, len(view.Files))
+	for _, file := range view.Files {
+		byPath[file.Path] = file.ID
+		pathOf[file.ID] = file.Path
+	}
+	seen := map[uint64]bool{}
+	var lex []tokens.RankInput
+	for _, hit := range result.Hits {
+		if hit.SymbolID == 0 || seen[hit.SymbolID] {
+			continue
+		}
+		seen[hit.SymbolID] = true
+		lex = append(lex, tokens.RankInput{SymbolID: hit.SymbolID, FileID: byPath[hit.Path]})
+	}
+	vecHits, vecPartial := d.vectorHits(ctx, req.Query)
+	vec := make([]tokens.RankInput, len(vecHits))
+	for i, hit := range vecHits {
+		vec[i] = tokens.RankInput{SymbolID: hit.SymbolID, FileID: hit.FileID}
+	}
+	ranked := tokens.Rank(view, vec, lex, req.Query)
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > len(ranked) {
+		limit = len(ranked)
+	}
+	byID := make(map[uint64]store.Symbol, len(view.Symbols))
+	for _, sym := range view.Symbols {
+		byID[sym.ID] = sym
+	}
+	hits := make([]query.Hit, 0, limit)
+	for _, row := range ranked[:limit] {
+		sym, ok := byID[row.SymbolID]
+		if !ok {
+			continue
+		}
+		hits = append(hits, query.Hit{
+			Path: pathOf[sym.FileID], Line: sym.StartLine, Kind: sym.Kind, Name: sym.Name, Symbol: sym.ID,
+		})
+	}
+	resp := d.statusResponse(false)
+	resp.OK = true
+	resp.Partial = result.Partial || vecPartial
+	resp.Hits = hits
+	return resp
+}
+
+// vectorHits embeds text and searches the resident set.
+// The bool is true when the vector list is incomplete.
+func (d *Daemon) vectorHits(ctx context.Context, text string) ([]tokens.VectorHit, bool) {
+	if !embed.EmbeddingsEnabled() || strings.TrimSpace(text) == "" {
+		return nil, true
+	}
+	cfg, ok := d.cachedEmbedConfig()
+	if !ok {
+		return nil, true
+	}
+	spec, err := embed.Lookup(cfg.Model)
+	if err != nil || spec.ID == "none" || spec.Pooling == "" {
+		return nil, true
+	}
+	dims := spec.DefaultDims
+	if cfg.Dims > 0 && cfg.Dims <= spec.NativeDims && cfg.Dims%8 == 0 {
+		dims = cfg.Dims
+		spec.DefaultDims = dims
+	}
+	d.mu.Lock()
+	set := d.vecs
+	embedding := d.embedding
+	unavailable := d.embedUnavailable
+	model, width := d.vecModel, d.vecDims
+	d.mu.Unlock()
+	if unavailable || set == nil || set.Len() == 0 || model != spec.ID || width != dims {
+		return nil, true
+	}
+	backend, err := d.openBackend(spec)
+	if err != nil {
+		return nil, true
+	}
+	defer backend.Close()
+	vecs, err := backend.Embed(ctx, []string{spec.FormatQuery(text)})
+	if err != nil || len(vecs) != 1 {
+		return nil, true
+	}
+	found, err := set.Search(vecs[0], 128)
+	if err != nil {
+		return nil, true
+	}
+	hits := make([]tokens.VectorHit, len(found))
+	for i, hit := range found {
+		hits[i] = tokens.VectorHit{SymbolID: hit.SymbolID, FileID: hit.FileID, Score: float64(hit.Score)}
+	}
+	return hits, embedding
 }
 
 func (d *Daemon) waitSearch(ctx context.Context, partial bool) error {
@@ -1262,15 +1380,16 @@ func (d *Daemon) pack(ctx context.Context, req query.Request) query.Response {
 	resp := d.statusResponse(true)
 	resp.OK = true
 	view := d.store.View()
+	vecHits, vecPartial := d.vectorHits(ctx, req.Query)
 	packer := &tokens.Packer{Tokenizer: tok}
-	res := packer.Pack(ctx, view, nil, req.Query, tokens.PackOpts{
+	res := packer.Pack(ctx, view, vecHits, req.Query, tokens.PackOpts{
 		Root:      d.root,
 		Budget:    req.Budget,
 		FocalPct:  req.Focal,
 		Prune:     req.Prune,
 		Tokenizer: tok,
 	})
-	resp.Partial = resp.Partial || res.Partial
+	resp.Partial = resp.Partial || res.Partial || vecPartial
 	resp.Pack = packToWire(res)
 	return resp
 }
