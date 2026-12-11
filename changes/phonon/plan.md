@@ -216,4 +216,25 @@ Verify t30 with `go test -tags notreesitter ./internal/vectors`. Verify t31 with
 
 ## latent-export
 
-Next slice. Cut the branch from `dev`. One pull request into `dev`. Add `phonon tokens --format vec` to serve `[N, D]` FP16/INT8 soft-token embedding tensors over the socket or read-only shared `mmap` under `<root>/.phonon/tmp/`. Tasks are not written yet.
+Cut the branch from `dev`. One pull request into `dev`. Spec: [docs/design/08-tokens.md](../../docs/design/08-tokens.md) section "Local LLM token & latent export (`phonon tokens`)".
+
+Add `phonon tokens --format vec` to serve `[N, D]` `fp16` (default) or `int8` soft-token embedding tensors from `vectors.bin` over the Unix socket inline (when the serialized response fits within `4 MiB`) or via read-only `0600` atomic temp files under `<root>/.phonon/tmp/` for zero-copy `mmap`, with TTL, startup, and shutdown cleanup.
+
+| Task | Owns | File |
+|---|---|---|
+| t33 | `vectors.Set.Dims`, `Records`, `Gather` | [t33-vector-gather.md](t33-vector-gather.md) |
+| t34 | `TokenExporter` `--format vec` selection & tensor assembly | [t34-token-exporter-vec.md](t34-token-exporter-vec.md) |
+| t35 | Wire schema, TOON format, `.phonon/tmp/` spillover & CLI tests | [t35-latent-wire-and-tmp.md](t35-latent-wire-and-tmp.md) |
+
+Files this slice adds or edits:
+
+| Path | Responsibility |
+|---|---|
+| `internal/vectors/vectors.go` | `Dims`, `Records`, `Gather` raw `fp16`/`int8` + `scales` |
+| `internal/tokens/export.go` | `--format vec` RRF + PageRank 3-tier selection and `[N, D]` gather |
+| `internal/query/query.go` | `MaxFrame`, `TokensResult` latent fields, TOON `FormatTokens` `vec` view |
+| `internal/daemon/vectmp.go` | `<root>/.phonon/tmp/` symlink-safe `0600` spillover + TTL/shutdown cleanup |
+| `internal/daemon/daemon.go` | `exportTokens` `--format vec` dispatch, `Serve` tmp lifecycle |
+| `internal/cli/cli_test.go` | `phonon tokens --format vec` CLI TOON/JSON/error checks |
+
+Verify t33 with `go test -count=1 -race -tags notreesitter ./internal/vectors`. Verify t34 with `go test -count=1 -race -tags notreesitter ./internal/tokens`. Verify t35 with `go test -count=1 -race -tags notreesitter ./...` and `go test -count=1 -tags "noembed notreesitter" ./...`. No test opens the network.
