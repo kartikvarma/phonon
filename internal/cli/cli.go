@@ -349,7 +349,7 @@ func runFind(args []string, stdout io.Writer) int {
 
 func runSearch(args []string, stdout io.Writer) int {
 	args = reorderFlags(args, "root", "glob", "fields")
-	if code := rejectUnknown(args, stdout, "root", "regex", "case", "word", "glob", "partial", "full", "fields", "json", "help", "h"); code != 0 {
+	if code := rejectUnknown(args, stdout, "root", "regex", "case", "word", "glob", "partial", "full", "semantic", "fields", "json", "help", "h"); code != 0 {
 		return code
 	}
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
@@ -361,6 +361,7 @@ func runSearch(args []string, stdout io.Writer) int {
 	glob := fs.String("glob", "", "path pattern")
 	partial := fs.Bool("partial", false, "search before trigrams finish")
 	full := fs.Bool("full", false, "include pre, post, and symbol")
+	semantic := fs.Bool("semantic", false, "rank symbols with vectors and PageRank")
 	fields := fs.String("fields", "", "extra columns")
 	asJSON := fs.Bool("json", false, "print the socket object")
 	help := fs.Bool("help", false, "show flags")
@@ -382,7 +383,7 @@ func runSearch(args []string, stdout io.Writer) int {
 	}
 	req := query.Request{
 		Op: "search", Query: strings.Join(fs.Args(), " "), Regex: *regex, Case: *caseSensitive,
-		Word: *word, Glob: *glob, Partial: *partial,
+		Word: *word, Glob: *glob, Partial: *partial, Semantic: *semantic,
 	}
 	resp, err := query.Call(root, req)
 	if err != nil {
@@ -814,7 +815,7 @@ const tokensHelp = `phonon tokens QUERY [--root PATH] [--format ids|vec] [--dtyp
 const findHelp = `phonon find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
 `
 
-const searchHelp = `phonon search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
+const searchHelp = `phonon search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--semantic] [--fields LIST] [--json]
 `
 
 const mcpHelp = `phonon mcp --root PATH

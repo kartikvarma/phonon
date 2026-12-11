@@ -173,10 +173,14 @@ func (s *Server) callTool(params json.RawMessage) (any, int, string) {
 	if op == "search_text" {
 		op = "search"
 	}
+	if op == "pack_context" {
+		op = "pack"
+	}
 	resp, err := query.Call(s.Root, query.Request{
 		Op: op, Query: args.Query, Scope: args.Scope, Limit: args.Limit, Path: args.Path,
 		Regex: args.Regex, Case: args.Case, Word: args.Word, Glob: args.Glob, PerFile: args.PerFile,
 		Partial: args.Partial, Line: args.Line, Depth: args.Depth, Budget: args.Budget, Direction: args.Direction,
+		Tokenizer: args.Tokenizer, Prune: args.Prune, Focal: args.Focal, Semantic: args.Semantic,
 	})
 	if err != nil {
 		return toolBody(query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}), true), 0, ""
@@ -204,6 +208,10 @@ type toolArgs struct {
 	Direction string          `json:"direction"`
 	Full      bool            `json:"full"`
 	Fields    json.RawMessage `json:"fields"`
+	Tokenizer string          `json:"tokenizer"`
+	Prune     bool            `json:"prune"`
+	Focal     int             `json:"focal"`
+	Semantic  bool            `json:"semantic"`
 }
 
 func render(name string, resp query.Response, args toolArgs) string {
@@ -219,6 +227,8 @@ func render(name string, resp query.Response, args toolArgs) string {
 		return query.FormatCallers(resp, args.Query, fields)
 	case "map":
 		return query.FormatMap(resp, fields...)
+	case "pack_context":
+		return query.FormatPack(resp, fields)
 	default:
 		return query.FormatStatus("", resp)
 	}
@@ -264,18 +274,20 @@ func toolBody(text string, isError bool) map[string]any {
 
 var known = map[string]bool{
 	"find": true, "search_text": true, "define": true, "callers": true, "map": true, "status": true,
+	"pack_context": true,
 }
 
 func toolList() []map[string]any {
 	desc := map[string]string{
-		"find":        "Rank file paths and symbol names.",
-		"search_text": "Search file contents.",
-		"define":      "Show where a name is declared.",
-		"callers":     "Show call edges for one symbol.",
-		"map":         "Rank files for a query and list signatures.",
-		"status":      "Show the index phase and message.",
+		"find":         "Rank file paths and symbol names.",
+		"search_text":  "Search file contents.",
+		"define":       "Show where a name is declared.",
+		"callers":      "Show call edges for one symbol.",
+		"map":          "Rank files for a query and list signatures.",
+		"status":       "Show the index phase and message.",
+		"pack_context": "Pack exact-budgeted source context for a query.",
 	}
-	order := []string{"find", "search_text", "define", "callers", "map", "status"}
+	order := []string{"find", "search_text", "define", "callers", "map", "status", "pack_context"}
 	prop := func(kind string) map[string]string { return map[string]string{"type": kind} }
 	schema := map[string]any{
 		"type": "object",
@@ -285,7 +297,8 @@ func toolList() []map[string]any {
 			"word": prop("boolean"), "glob": prop("string"), "per_file": prop("integer"),
 			"partial": prop("boolean"), "line": prop("integer"), "depth": prop("integer"),
 			"budget": prop("integer"), "direction": prop("string"), "full": prop("boolean"),
-			"fields": prop("string"),
+			"fields": prop("string"), "tokenizer": prop("string"), "prune": prop("boolean"),
+			"focal": prop("integer"), "semantic": prop("boolean"),
 		},
 	}
 	out := make([]map[string]any, len(order))

@@ -110,7 +110,7 @@ func TestFindTOONAndJSON(t *testing.T) {
 
 func TestSearchTOONEmptyAndFull(t *testing.T) {
 	root := shortRoot(t)
-	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nvar hmac = 1\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "alpha.go"), []byte("package alpha\nvar hmac = 1\nfunc Widget() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -153,6 +153,24 @@ func TestSearchTOONEmptyAndFull(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "hits[1]{path,line,def,mid,pre,post,symbol}:") {
 		t.Fatalf("%s", out.String())
+	}
+	out.Reset()
+	code = Run([]string{"search", "Widget", "--semantic", "--root", root}, &out)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "hits[") || !strings.Contains(out.String(), "Widget") || !strings.Contains(out.String(), "kind,name") {
+		t.Fatalf("semantic\n%s", out.String())
+	}
+	out.Reset()
+	code = Run([]string{"search", "missing", "--semantic", "--root", root}, &out)
+	if code != 0 || !strings.Contains(out.String(), "count: 0") || !strings.Contains(out.String(), "--semantic") {
+		t.Fatalf("empty semantic exit %d\n%s", code, out.String())
+	}
+	out.Reset()
+	code = Run([]string{"search", "Widget", "--semantic", "--fields", "symbol", "--root", root}, &out)
+	if code != 0 || !strings.Contains(out.String(), "kind,name,symbol") {
+		t.Fatalf("semantic fields exit %d\n%s", code, out.String())
 	}
 	out.Reset()
 	code = Run([]string{"search", "hmac", "--nope"}, &out)

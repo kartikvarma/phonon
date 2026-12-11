@@ -43,6 +43,7 @@ type Request struct {
 	Focal     int    `json:"focal,omitempty"`
 	Format    string `json:"format,omitempty"`
 	DType     string `json:"dtype,omitempty"`
+	Semantic  bool   `json:"semantic,omitempty"`
 }
 
 // Ref is one symbol row for define, callers, or an ambiguous list.
@@ -59,6 +60,7 @@ type Ref struct {
 type Hit struct {
 	Path   string `json:"path"`
 	Kind   string `json:"kind,omitempty"`
+	Name   string `json:"name,omitempty"`
 	Line   int    `json:"line"`
 	Score  int    `json:"score,omitempty"`
 	Pre    string `json:"pre,omitempty"`
@@ -166,6 +168,7 @@ type Response struct {
 	Partial   bool          `json:"partial"`
 	Scanned   bool          `json:"scanned,omitempty"`
 	Truncated bool          `json:"truncated"`
+	Semantic  bool          `json:"semantic,omitempty"`
 	Hits      []Hit         `json:"hits,omitempty"`
 	Symbols   []Ref         `json:"symbols,omitempty"`
 	Edges     []Ref         `json:"edges,omitempty"`
@@ -318,6 +321,9 @@ func FormatFind(resp Response, fields []string) string {
 
 // FormatSearch renders a search result. full adds pre, post, and symbol.
 func FormatSearch(resp Response, full bool, fields []string) string {
+	if resp.Semantic || semanticShape(resp) {
+		return formatSemantic(resp, full, fields)
+	}
 	extra := map[string]bool{}
 	if full {
 		extra["pre"] = true
@@ -365,6 +371,60 @@ func FormatSearch(resp Response, full bool, fields []string) string {
 	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
 	b.WriteString(table("hits", cols, rows))
 	b.WriteString(list("help", []string{"Run `phonon search <query> --glob <pattern>`"}))
+	return b.String()
+}
+
+func semanticShape(resp Response) bool {
+	for _, hit := range resp.Hits {
+		if hit.Name != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func formatSemantic(resp Response, full bool, fields []string) string {
+	extra := map[string]bool{}
+	if full {
+		extra["symbol"] = true
+	}
+	for _, field := range fields {
+		switch field {
+		case "pre", "post", "symbol":
+			extra[field] = true
+		}
+	}
+	cols := []string{"path", "line", "kind", "name"}
+	for _, name := range []string{"pre", "post", "symbol"} {
+		if extra[name] {
+			cols = append(cols, name)
+		}
+	}
+	rows := make([][]string, len(resp.Hits))
+	for i, hit := range resp.Hits {
+		row := []string{hit.Path, fmt.Sprintf("%d", hit.Line), hit.Kind, hit.Name}
+		for _, name := range []string{"pre", "post", "symbol"} {
+			if !extra[name] {
+				continue
+			}
+			switch name {
+			case "pre":
+				row = append(row, hit.Pre)
+			case "post":
+				row = append(row, hit.Post)
+			case "symbol":
+				row = append(row, fmt.Sprintf("%d", hit.Symbol))
+			}
+		}
+		rows[i] = row
+	}
+	var b strings.Builder
+	b.WriteString(header(resp))
+	fmt.Fprintf(&b, "count: %d\n", len(resp.Hits))
+	fmt.Fprintf(&b, "scanned: %t\n", resp.Scanned)
+	fmt.Fprintf(&b, "truncated: %t\n", resp.Truncated)
+	b.WriteString(table("hits", cols, rows))
+	b.WriteString(list("help", []string{"Run `phonon search <query> --semantic`"}))
 	return b.String()
 }
 

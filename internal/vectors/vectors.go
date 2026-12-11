@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -131,8 +132,133 @@ func (s *Set) Equal(other *Set) bool {
 	return true
 }
 
+// Hit is one search result. Score is the fp16 cosine of the query.
+type Hit struct {
+	Record
+	Score float32
+}
+
+// Search returns the limit nearest rows. Coarse rank is the int8 dot product,
+// with sign-sketch Hamming breaking ties. The survivors are reranked by fp16 cosine.
+// ponytail: scores every row; a bounded heap if query latency matters.
+func (s *Set) Search(query []float32, limit int) ([]Hit, error) {
+	if s == nil || limit < 1 {
+		return nil, nil
+	}
+	defer runtime.KeepAlive(s)
+	if len(query) != s.dims {
+		return nil, fmt.Errorf("vector width %d, want %d", len(query), s.dims)
+	}
+	for _, f := range query {
+		if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+			return nil, fmt.Errorf("non-finite vector component")
+		}
+	}
+	if len(s.rows) == 0 {
+		return nil, nil
+	}
+	var peak float32
+	for _, f := range query {
+		peak = max(peak, float32(math.Abs(float64(f))))
+	}
+	if peak == 0 {
+		return nil, nil
+	}
+
+	code, q, scale := encode(query)
+	type coarse struct {
+		idx   int
+		score float64
+		ham   int
+	}
+	pool := make([]coarse, len(s.rows))
+	for i, r := range s.rows {
+		var dot int
+		for j := range s.dims {
+			dot += int(int8(q[j])) * int(int8(r.q[j]))
+		}
+		pool[i] = coarse{i, float64(scale) * float64(r.scale) * float64(dot), hamming(code, r.code)}
+	}
+	slices.SortFunc(pool, func(a, b coarse) int {
+		if a.score != b.score {
+			if a.score > b.score {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(a.ham, b.ham); c != 0 {
+			return c
+		}
+		return cmpRecord(s.rows[a.idx].rec, s.rows[b.idx].rec)
+	})
+	k := max(128, limit)
+	if k > len(pool) {
+		k = len(pool)
+	}
+	pool = pool[:k]
+
+	qv := make([]float32, s.dims)
+	var sum float64
+	for _, f := range query {
+		sum += float64(f) * float64(f)
+	}
+	inv := float32(1 / math.Sqrt(sum))
+	for i, f := range query {
+		qv[i] = f * inv
+	}
+	type fine struct {
+		idx   int
+		score float32
+	}
+	ranked := make([]fine, len(pool))
+	for i, c := range pool {
+		h := s.rows[c.idx].half
+		var dot float64
+		for j := range qv {
+			dot += float64(qv[j]) * float64(halfToFloat(binary.LittleEndian.Uint16(h[2*j:])))
+		}
+		ranked[i] = fine{c.idx, float32(dot)}
+	}
+	slices.SortFunc(ranked, func(a, b fine) int {
+		if a.score != b.score {
+			if a.score > b.score {
+				return -1
+			}
+			return 1
+		}
+		return cmpRecord(s.rows[a.idx].rec, s.rows[b.idx].rec)
+	})
+	if limit > len(ranked) {
+		limit = len(ranked)
+	}
+	hits := make([]Hit, limit)
+	for i := range hits {
+		hits[i] = Hit{Record: s.rows[ranked[i].idx].rec, Score: ranked[i].score}
+	}
+	return hits, nil
+}
+
+func hamming(a, b []byte) int {
+	n := 0
+	for i := range a {
+		n += bits.OnesCount8(a[i] ^ b[i])
+	}
+	return n
+}
+
+func cmpRecord(a, b Record) int {
+	if c := cmp.Compare(a.FileID, b.FileID); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.SymbolID, b.SymbolID); c != 0 {
+		return c
+	}
+	return bytes.Compare(a.Hash[:], b.Hash[:])
+}
+
 // Lookup returns the fp16-decoded vector for a chunk hash.
 func (s *Set) Lookup(hash [32]byte) ([]float32, bool) {
+	defer runtime.KeepAlive(s)
 	i, ok := s.byHash[hash]
 	if !ok {
 		return nil, false

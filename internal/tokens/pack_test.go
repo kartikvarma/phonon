@@ -183,6 +183,55 @@ func TestPackPruneAndVectorPartial(t *testing.T) {
 	}
 }
 
+func TestPackPrefersStrongerFusionOverPageRank(t *testing.T) {
+	root, snap := buildPackFixture(t)
+	res := (&Packer{Tokenizer: Default()}).Pack(context.Background(), snap, []VectorHit{
+		{SymbolID: symbols.ID(3, 1), FileID: 3, Score: 0.9},
+		{SymbolID: symbols.ID(1, 1), FileID: 1, Score: 0.2},
+	}, "unrelated semantic query", PackOpts{Root: root, Budget: 512})
+	if len(res.Focal) == 0 || res.Focal[0].Name != "RecordMetric" {
+		t.Fatalf("focal %+v", res.Focal)
+	}
+}
+
+func TestPackUsesFileWindowVector(t *testing.T) {
+	root, snap := buildPackFixture(t)
+	snap.Symbols = append(snap.Symbols, store.Symbol{
+		ID: symbols.ID(3, 0), FileID: 3, Name: "metrics.go", Kind: "file",
+		StartLine: 1, EndLine: 5, SpanKnown: true, Sig: "metrics.go",
+	})
+	res := (&Packer{Tokenizer: Default()}).Pack(context.Background(), snap, []VectorHit{
+		{FileID: 3},
+	}, "unrelated semantic query", PackOpts{Root: root, Budget: 512})
+	if res.Partial || len(res.Focal) == 0 || res.Focal[0].Name != "metrics.go" {
+		t.Fatalf("window partial=%v focal %+v", res.Partial, res.Focal)
+	}
+	missed := (&Packer{Tokenizer: Default()}).Pack(context.Background(), snap, []VectorHit{
+		{FileID: 99},
+	}, "unrelated semantic query", PackOpts{Root: root, Budget: 512})
+	if !missed.Partial {
+		t.Fatal("unused window hit cleared partial")
+	}
+}
+
+func TestExtractFileSymbolKeepsBody(t *testing.T) {
+	lines := []string{"package p", "", "func Beta() {}", "func Gamma() {}"}
+	decls := []store.Symbol{
+		{Kind: "func", Name: "Beta", StartLine: 3},
+		{Kind: "func", Name: "Gamma", StartLine: 4},
+	}
+	fileSym := store.Symbol{Kind: "file", Name: "p.go", StartLine: 1, EndLine: 1, SpanKnown: false}
+	code, end := extractSymbolCode(fileSym, "p.go", decls, lines, false)
+	if end != len(lines) || !strings.Contains(code, "func Beta") || !strings.Contains(code, "func Gamma") {
+		t.Fatalf("file code %q end %d", code, end)
+	}
+	fn := store.Symbol{Kind: "func", Name: "Beta", StartLine: 3, EndLine: 3, SpanKnown: false}
+	code, end = extractSymbolCode(fn, "p.go", decls, lines, false)
+	if end != 3 || strings.Contains(code, "Gamma") || !strings.Contains(code, "func Beta") {
+		t.Fatalf("func code %q end %d", code, end)
+	}
+}
+
 func assertExactTokens(t *testing.T, tok Tokenizer, res PackResult) {
 	t.Helper()
 	sum := 0
