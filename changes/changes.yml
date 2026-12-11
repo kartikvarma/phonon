@@ -196,7 +196,7 @@ slices:
         path: changes/phonon/t33-vector-gather.md
       - id: t34
         title: "TokenExporter --format vec selection and tensor assembly"
-        status: proposed
+        status: done
         path: changes/phonon/t34-token-exporter-vec.md
       - id: t35
         title: "Wire schema, TOON format, tmp mmap spillover, and CLI tests"
