@@ -299,8 +299,31 @@ func TestPackAndTokensCLI(t *testing.T) {
 	}
 
 	out.Reset()
-	if code := Run([]string{"tokens", "Foo", "--format", "vec", "--root", root}, &out); code != 1 || !strings.Contains(out.String(), "error: invalid_query") {
+	if code := Run([]string{"tokens", "Foo", "--format", "vec", "--root", root}, &out); code != 0 {
 		t.Fatalf("tokens --format vec exit %d\n%s", code, out.String())
+	}
+	for _, want := range []string{"format: vec", "partial: true", "shape[2]: 0,0"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("tokens --format vec TOON missing %q:\n%s", want, out.String())
+		}
+	}
+
+	out.Reset()
+	if code := Run([]string{"tokens", "Foo", "--format", "vec", "--dtype", "int8", "--json", "--root", root}, &out); code != 0 {
+		t.Fatalf("tokens --format vec --dtype int8 --json exit %d\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), `"format":"vec"`) || !strings.Contains(out.String(), `"dtype":"int8"`) {
+		t.Fatalf("tokens --format vec --json unexpected:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := Run([]string{"tokens", "Foo", "--format", "bogus", "--root", root}, &out); code != 1 || !strings.Contains(out.String(), "error: invalid_query") {
+		t.Fatalf("tokens --format bogus exit %d\n%s", code, out.String())
+	}
+
+	out.Reset()
+	if code := Run([]string{"tokens", "Foo", "--format", "vec", "--dtype", "bogus", "--root", root}, &out); code != 1 || !strings.Contains(out.String(), "error: invalid_query") {
+		t.Fatalf("tokens --dtype bogus exit %d\n%s", code, out.String())
 	}
 
 	out.Reset()

@@ -2,15 +2,15 @@
 
 - **id:** t35
 - **slice:** latent-export
-- **status:** proposed
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] `query.MaxFrame` is exported (`4 MiB`), `query.TokensResult` includes optional `model`, `dtype`, `shape`, `tensor`, `scales`, `tensorPath` JSON fields, and `FormatTokens` renders `--format vec` in TOON while keeping `--format ids` output unchanged.
-- [ ] `Daemon.exportTokens` validates `Format` (`""`, `"ids"`, `"vec"`), keeps `--format ids` without opening the embedding backend, and for `--format vec` exports from resident vectors (or returns `OK: true, Partial: true, Shape: [0, 0]` when vectors are absent/disabled).
-- [ ] When an inline `--format vec` response would exceed `query.MaxFrame` (or `d.vecInlineMax`), `Daemon` writes the raw `[N, D]` tensor atomically (`O_NOFOLLOW`, `0600`, `O_EXCL` + rename) under `<root>/.phonon/tmp/vec-<rand>.bin`, clears inline `Tensor`, and returns `TensorPath`.
-- [ ] `<root>/.phonon/tmp/` temp tensors are cleaned on TTL expiry, daemon startup, and daemon shutdown without following symlinks outside `<root>/.phonon`.
-- [ ] `phonon tokens --format vec` CLI TOON, `--json`, `--dtype`, and invalid flag/format/dtype exit codes pass, and both `go test -count=1 -race -tags notreesitter ./...` and `go test -count=1 -tags "noembed notreesitter" ./...` pass.
+- [x] `query.MaxFrame` is exported (`4 MiB`), `query.TokensResult` includes optional `model`, `dtype`, `shape`, `tensor`, `scales`, `tensorPath` JSON fields, and `FormatTokens` renders `--format vec` in TOON while keeping `--format ids` output unchanged.
+- [x] `Daemon.exportTokens` validates `Format` (`""`, `"ids"`, `"vec"`), keeps `--format ids` without opening the embedding backend, and for `--format vec` exports from resident vectors (or returns `OK: true, Partial: true, Shape: [0, 0]` when vectors are absent/disabled).
+- [x] When an inline `--format vec` response would exceed `query.MaxFrame` (or `d.vecInlineMax`), `Daemon` writes the raw `[N, D]` tensor atomically (`O_NOFOLLOW`, `0600`, `O_EXCL` + rename) under `<root>/.phonon/tmp/vec-<rand>.bin`, clears inline `Tensor`, and returns `TensorPath`.
+- [x] `<root>/.phonon/tmp/` temp tensors are cleaned on TTL expiry, daemon startup, and daemon shutdown without following symlinks outside `<root>/.phonon`.
+- [x] `phonon tokens --format vec` CLI TOON, `--json`, `--dtype`, and invalid flag/format/dtype exit codes pass, and both `go test -count=1 -race -tags notreesitter ./...` and `go test -count=1 -tags "noembed notreesitter" ./...` pass.
 
 ## Interfaces this task owns
 

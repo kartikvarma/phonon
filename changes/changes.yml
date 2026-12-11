@@ -187,7 +187,7 @@ slices:
         status: done
         path: changes/phonon/t32-hybrid-query.md
   - id: latent-export
-    status: in_progress
+    status: review
     interfaces: [VectorStore, TokenExporter, QueryTokens]
     tasks:
       - id: t33
@@ -200,5 +200,5 @@ slices:
         path: changes/phonon/t34-token-exporter-vec.md
       - id: t35
         title: "Wire schema, TOON format, tmp mmap spillover, and CLI tests"
-        status: proposed
+        status: done
         path: changes/phonon/t35-latent-wire-and-tmp.md
