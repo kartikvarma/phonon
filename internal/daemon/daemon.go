@@ -94,6 +94,8 @@ type Daemon struct {
 	vecs             *vectors.Set
 	vecModel         string
 	vecDims          int
+	vecInlineMax     int
+	vecTmpTTL        time.Duration
 }
 
 // New returns a daemon for root. Root must be a directory.
@@ -118,6 +120,7 @@ func New(root string) (*Daemon, error) {
 		embedQuiet: 750 * time.Millisecond,
 		embedKick:  make(chan struct{}, 1),
 		embedDirty: map[uint32]bool{},
+		vecTmpTTL:  defaultVecTmpTTL,
 	}
 	d.openBackend = func(spec embed.ModelSpec) (embed.Backend, error) {
 		dir, err := embed.CacheDir()
@@ -155,6 +158,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	if err := stateDirMatches(dirFile, dir); err != nil {
 		return err
 	}
+	d.cleanupTmp(true)
 	d.setLogDir(dir)
 	sock := filepath.Join(dir, "daemon.sock")
 	ln, err := net.Listen("unix", sock)
@@ -169,10 +173,15 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		ln.Close()
 		return err
 	}
-	d.bg.Add(1)
+	defer d.cleanupTmp(true)
+	d.bg.Add(2)
 	go func() {
 		defer d.bg.Done()
 		d.Build(ctx)
+	}()
+	go func() {
+		defer d.bg.Done()
+		d.tmpLoop(ctx)
 	}()
 	defer d.bg.Wait()
 	go func() {
@@ -1480,7 +1489,65 @@ func packToWire(res tokens.PackResult) *query.PackResult {
 	}
 }
 
+type vecSource struct{ set *vectors.Set }
+
+func (v vecSource) Dims() int { return v.set.Dims() }
+
+func (v vecSource) Chunks() []tokens.VecChunk {
+	recs := v.set.Records()
+	out := make([]tokens.VecChunk, len(recs))
+	for i, r := range recs {
+		out[i] = tokens.VecChunk{
+			Hash:      r.Hash,
+			FileID:    r.FileID,
+			SymbolID:  r.SymbolID,
+			StartLine: r.StartLine,
+			EndLine:   r.EndLine,
+		}
+	}
+	return out
+}
+
+func (v vecSource) Gather(hashes [][32]byte, dtype string) ([]byte, []float32, error) {
+	return v.set.Gather(hashes, dtype)
+}
+
+func (d *Daemon) activeVectors() (*vectors.Set, string, bool) {
+	if !embed.EmbeddingsEnabled() {
+		return nil, "", false
+	}
+	cfg, ok := d.cachedEmbedConfig()
+	if !ok {
+		d.closeBackend()
+		return nil, "", false
+	}
+	spec, err := embed.Lookup(cfg.Model)
+	if err != nil || spec.ID == "none" || spec.Pooling == "" {
+		d.closeBackend()
+		return nil, "", false
+	}
+	dims := spec.DefaultDims
+	if cfg.Dims > 0 && cfg.Dims <= spec.NativeDims && cfg.Dims%8 == 0 {
+		dims = cfg.Dims
+	}
+	d.mu.Lock()
+	set, embedding, unavailable := d.vecs, d.embedding, d.embedUnavailable
+	model, width := d.vecModel, d.vecDims
+	d.mu.Unlock()
+	if unavailable || set == nil || set.Len() == 0 || model != spec.ID || width != dims {
+		return nil, spec.ID, embedding
+	}
+	return set, spec.ID, embedding
+}
+
 func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Response {
+	format := req.Format
+	if format == "" {
+		format = "ids"
+	}
+	if format != "ids" && format != "vec" {
+		return d.fail("invalid_query", "unsupported format: "+format)
+	}
 	if req.Budget < 0 {
 		return d.fail("invalid_query", "tokens must be non-negative")
 	}
@@ -1493,9 +1560,13 @@ func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Resp
 	if err := validateTokenizerSpec(req.Tokenizer); err != nil {
 		return d.fail("invalid_query", err.Error())
 	}
-	tok, err := tokens.Open(req.Tokenizer)
-	if err != nil {
-		return d.fail("invalid_query", err.Error())
+	var tok tokens.Tokenizer
+	if format == "ids" {
+		var err error
+		tok, err = tokens.Open(req.Tokenizer)
+		if err != nil {
+			return d.fail("invalid_query", err.Error())
+		}
 	}
 	if !req.Partial {
 		if err := d.waitSymbols(ctx); err != nil {
@@ -1509,11 +1580,57 @@ func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Resp
 	resp := d.statusResponse(true)
 	resp.OK = true
 	view := d.store.View()
+
+	if format == "vec" {
+		vecSet, vecModel, embedding := d.activeVectors()
+		var vecHits []tokens.VectorHit
+		vecPartial := true
+		if vecSet != nil && vecSet.Len() > 0 && strings.TrimSpace(req.Query) != "" {
+			vecHits, vecPartial = d.vectorHits(ctx, req.Query)
+		}
+		var src tokens.VectorSource
+		if vecSet != nil {
+			src = vecSource{vecSet}
+		}
+		res, err := (&tokens.TokenExporter{}).Export(ctx, view, vecHits, req.Query, tokens.ExportOpts{
+			Root:     d.root,
+			Format:   "vec",
+			DType:    req.DType,
+			Budget:   req.Budget,
+			FocalPct: req.Focal,
+			Vectors:  src,
+			Model:    vecModel,
+		})
+		if err != nil {
+			return d.fail("invalid_query", err.Error())
+		}
+		resp.Partial = resp.Partial || res.Partial || vecPartial || embedding
+		resp.Tokens = &query.TokensResult{
+			Format:     res.Format,
+			Model:      res.Model,
+			DType:      res.DType,
+			Shape:      res.Shape,
+			Budget:     res.Budget,
+			TokensUsed: res.TokensUsed,
+			Spans:      toQuerySpans(res.Spans),
+			Tensor:     res.Tensor,
+			Scales:     res.Scales,
+		}
+		if d.needsTensorSpill(resp) {
+			path, err := d.writeVecTmp(res.Tensor)
+			if err != nil {
+				return d.fail("io_error", err.Error())
+			}
+			resp.Tokens.Tensor = nil
+			resp.Tokens.TensorPath = path
+		}
+		return resp
+	}
+
 	exp := &tokens.TokenExporter{Tokenizer: tok}
-	// nil vectors: latent-export owns tokens --format vec.
 	res, err := exp.Export(ctx, view, nil, req.Query, tokens.ExportOpts{
 		Root:      d.root,
-		Format:    req.Format,
+		Format:    format,
 		DType:     req.DType,
 		Budget:    req.Budget,
 		FocalPct:  req.Focal,
@@ -1523,8 +1640,21 @@ func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Resp
 	if err != nil {
 		return d.fail("invalid_query", err.Error())
 	}
-	spans := make([]query.TokenSpan, len(res.Spans))
-	for i, sp := range res.Spans {
+	resp.Partial = resp.Partial || res.Partial
+	resp.Tokens = &query.TokensResult{
+		Format:     res.Format,
+		Tokenizer:  res.Tokenizer,
+		Budget:     res.Budget,
+		TokensUsed: res.TokensUsed,
+		IDs:        res.IDs,
+		Spans:      toQuerySpans(res.Spans),
+	}
+	return resp
+}
+
+func toQuerySpans(src []tokens.TokenSpan) []query.TokenSpan {
+	spans := make([]query.TokenSpan, len(src))
+	for i, sp := range src {
 		spans[i] = query.TokenSpan{
 			Tier:       sp.Tier,
 			SymbolID:   sp.SymbolID,
@@ -1536,16 +1666,7 @@ func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Resp
 			ChunkHash:  sp.ChunkHash,
 		}
 	}
-	resp.Partial = resp.Partial || res.Partial
-	resp.Tokens = &query.TokensResult{
-		Format:     res.Format,
-		Tokenizer:  res.Tokenizer,
-		Budget:     res.Budget,
-		TokensUsed: res.TokensUsed,
-		IDs:        res.IDs,
-		Spans:      spans,
-	}
-	return resp
+	return spans
 }
 
 func validateTokenizerSpec(spec string) error {

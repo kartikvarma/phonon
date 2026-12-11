@@ -115,3 +115,74 @@ func TestEscapeTOONAndFormatPackQuoting(t *testing.T) {
 		t.Fatalf("found CSV double-quote instead of TOON escape:\n%s", toon)
 	}
 }
+
+func TestFormatTokensVecInlineAndSpilled(t *testing.T) {
+	inline := FormatTokens(Response{
+		OK:     true,
+		Status: Status{Phase: "ready", Message: "Index ready."},
+		Tokens: &TokensResult{
+			Format:     "vec",
+			Model:      "gemma2",
+			DType:      "fp16",
+			Shape:      []uint32{1, 2},
+			Budget:     16,
+			TokensUsed: 1,
+			Spans: []TokenSpan{{
+				Tier: 1, SymbolID: 7, Path: "a.go", StartLine: 2, EndLine: 5, ChunkHash: "abcd",
+			}},
+			Tensor: []byte{1, 2, 3, 4},
+		},
+	})
+	for _, want := range []string{
+		"format: vec", "model: gemma2", "dtype: fp16", "shape[2]: 1,2",
+		"tokens: 1/16", "spans[1]{tier,symbolId,path,startLine,endLine,chunkHash}:",
+		"1,7,a.go,2,5,abcd", "tensorBytes: 4", "tensor: AQIDBA==",
+	} {
+		if !strings.Contains(inline, want) {
+			t.Fatalf("inline vec TOON missing %q:\n%s", want, inline)
+		}
+	}
+
+	spilled := FormatTokens(Response{
+		OK:     true,
+		Status: Status{Phase: "ready", Message: "Index ready."},
+		Tokens: &TokensResult{
+			Format:     "vec",
+			Model:      "gemma2",
+			DType:      "int8",
+			Shape:      []uint32{1, 2},
+			Budget:     16,
+			TokensUsed: 1,
+			Spans:      []TokenSpan{{Tier: 1, SymbolID: 7, Path: "a.go", StartLine: 2, EndLine: 5, ChunkHash: "abcd"}},
+			Scales:     []float32{0.25},
+			TensorPath: "/tmp/repo/.phonon/tmp/vec-1234.bin",
+		},
+	})
+	for _, want := range []string{
+		"dtype: int8", "scales[1]: 0.25", "tensorPath: /tmp/repo/.phonon/tmp/vec-1234.bin",
+	} {
+		if !strings.Contains(spilled, want) {
+			t.Fatalf("spilled vec TOON missing %q:\n%s", want, spilled)
+		}
+	}
+	if strings.Contains(spilled, "tensorBytes:") || strings.Contains(spilled, "\ntensor:") {
+		t.Fatalf("spilled vec TOON should omit inline tensor fields:\n%s", spilled)
+	}
+
+	empty := FormatTokens(Response{
+		OK:      true,
+		Partial: true,
+		Status:  Status{Phase: "ready", Message: "Index ready."},
+		Tokens: &TokensResult{
+			Format: "vec",
+			DType:  "fp16",
+			Shape:  []uint32{0, 0},
+			Budget: 2048,
+		},
+	})
+	for _, want := range []string{"partial: true", "shape[2]: 0,0", "spans[0]:", "tensorBytes: 0"} {
+		if !strings.Contains(empty, want) {
+			t.Fatalf("empty vec TOON missing %q:\n%s", want, empty)
+		}
+	}
+}
