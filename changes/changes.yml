@@ -192,7 +192,7 @@ slices:
     tasks:
       - id: t33
         title: "Raw fp16 and int8 tensor gather from vectors.bin"
-        status: proposed
+        status: done
         path: changes/phonon/t33-vector-gather.md
       - id: t34
         title: "TokenExporter --format vec selection and tensor assembly"

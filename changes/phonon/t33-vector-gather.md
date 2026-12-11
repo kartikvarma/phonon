@@ -2,14 +2,14 @@
 
 - **id:** t33
 - **slice:** latent-export
-- **status:** proposed
+- **status:** done
 
 ## Acceptance criteria
 
-- [ ] `vectors.Set.Dims() int` returns `0` when the receiver is nil and `s.dims` otherwise.
-- [ ] `vectors.Set.Records() []Record` returns `nil` when empty or nil, and a fresh slice copy of every `Record` in the set otherwise.
-- [ ] `vectors.Set.Gather(hashes [][32]byte, dtype string) (tensor []byte, scales []float32, err error)` validates `dtype` (`"fp16"` or `"int8"`), returns `nil, nil, nil` for empty `hashes`, guards against nil/empty sets, integer multiplication overflow, and missing chunk hashes, and preserves `runtime.KeepAlive(s)` while copying from `mmap`-backed slices.
-- [ ] For `"fp16"`, `tensor` is contiguous row-major `2*N*D` little-endian bytes matching `Lookup`; for `"int8"`, `tensor` is `N*D` signed bytes and `scales` has length `N` matching `encode`. Both work before and after `Save` + `Load` (`unix.Mmap`).
+- [x] `vectors.Set.Dims() int` returns `0` when the receiver is nil and `s.dims` otherwise.
+- [x] `vectors.Set.Records() []Record` returns `nil` when empty or nil, and a fresh slice copy of every `Record` in the set otherwise.
+- [x] `vectors.Set.Gather(hashes [][32]byte, dtype string) (tensor []byte, scales []float32, err error)` validates `dtype` (`"fp16"` or `"int8"`), returns `nil, nil, nil` for empty `hashes`, guards against nil/empty sets, integer multiplication overflow, and missing chunk hashes, and preserves `runtime.KeepAlive(s)` while copying from `mmap`-backed slices.
+- [x] For `"fp16"`, `tensor` is contiguous row-major `2*N*D` little-endian bytes matching `Lookup`; for `"int8"`, `tensor` is `N*D` signed bytes and `scales` has length `N` matching `encode`. Both work before and after `Save` + `Load` (`unix.Mmap`).
 
 ## Interfaces this task owns
 

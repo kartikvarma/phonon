@@ -439,3 +439,91 @@ func TestSwapReusesEncodedBytesIdentically(t *testing.T) {
 		t.Fatal("re-saved unchanged set was not byte-identical")
 	}
 }
+
+func TestGatherFP16AndInt8(t *testing.T) {
+	var nilSet *Set
+	if nilSet.Dims() != 0 || nilSet.Records() != nil {
+		t.Fatal("nil set Dims/Records should be zero/nil")
+	}
+	if _, _, err := nilSet.Gather([][32]byte{{1}}, "fp16"); err == nil {
+		t.Fatal("expected error gathering from nil set")
+	}
+
+	empty := New("gemma2", 16)
+	if empty.Dims() != 16 || empty.Records() != nil {
+		t.Fatalf("empty Dims=%d Records=%v", empty.Dims(), empty.Records())
+	}
+	if tensor, scales, err := empty.Gather(nil, "fp16"); err != nil || tensor != nil || scales != nil {
+		t.Fatalf("empty hashes gather = (%v, %v, %v)", tensor, scales, err)
+	}
+	if _, _, err := empty.Gather([][32]byte{{1}}, "bf16"); err == nil {
+		t.Fatal("expected unsupported dtype error")
+	}
+	if _, _, err := empty.Gather([][32]byte{{1}}, "fp16"); err == nil {
+		t.Fatal("expected missing chunk error")
+	}
+
+	a, b, c := entry(1, "ga", 1), entry(1, "gb", 2), entry(2, "gc", 3)
+	s := empty.Swap(Update{Files: map[uint32][]Entry{1: {a, b}, 2: {c}}})
+	recs := s.Records()
+	if len(recs) != 3 {
+		t.Fatalf("Records len=%d, want 3", len(recs))
+	}
+	recs[0].FileID = 999
+	if s.Records()[0].FileID == 999 {
+		t.Fatal("Records did not return a defensive copy")
+	}
+
+	checkSet := func(label string, set *Set) {
+		t.Helper()
+		hashes := [][32]byte{c.Hash, a.Hash}
+		fp16Bytes, scales, err := set.Gather(hashes, "fp16")
+		if err != nil || scales != nil {
+			t.Fatalf("%s fp16 Gather err=%v scales=%v", label, err, scales)
+		}
+		if len(fp16Bytes) != 2*16*2 {
+			t.Fatalf("%s fp16 len=%d, want %d", label, len(fp16Bytes), 2*16*2)
+		}
+		for i, h := range hashes {
+			want, ok := set.Lookup(h)
+			if !ok {
+				t.Fatalf("%s missing lookup %x", label, h[:4])
+			}
+			for j := range 16 {
+				got := halfToFloat(binary.LittleEndian.Uint16(fp16Bytes[(i*16+j)*2:]))
+				if got != want[j] {
+					t.Fatalf("%s fp16[%d][%d] = %v, want %v", label, i, j, got, want[j])
+				}
+			}
+		}
+
+		int8Bytes, scales, err := set.Gather(hashes, "int8")
+		if err != nil {
+			t.Fatalf("%s int8 Gather err=%v", label, err)
+		}
+		if len(int8Bytes) != 2*16 || len(scales) != 2 {
+			t.Fatalf("%s int8 len=%d scales=%d", label, len(int8Bytes), len(scales))
+		}
+		origs := [][]float32{c.Vec, a.Vec}
+		for i, orig := range origs {
+			for j := range 16 {
+				deq := float32(int8(int8Bytes[i*16+j])) * scales[i]
+				if math.Abs(float64(deq-orig[j])) > float64(scales[i])+1e-6 {
+					t.Fatalf("%s int8[%d][%d] = %v, want ~%v (scale %v)", label, i, j, deq, orig[j], scales[i])
+				}
+			}
+		}
+	}
+
+	checkSet("memory", s)
+
+	path := filepath.Join(t.TempDir(), "vectors.bin")
+	if err := s.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, ok := Load(path, "gemma2", 16)
+	if !ok {
+		t.Fatal("Load failed")
+	}
+	checkSet("mmap", loaded)
+}
