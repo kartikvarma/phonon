@@ -171,7 +171,7 @@ slices:
         status: done
         path: changes/phonon/t29-pinned-artifacts.md
   - id: hybrid-pack
-    status: review
+    status: done
     interfaces: [HybridRanker, QueryPack, QuerySearch, MCPServer]
     tasks:
       - id: t30

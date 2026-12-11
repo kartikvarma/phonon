@@ -2,10 +2,10 @@
 
 - **id:** phonon
 - **pr_policy:** one_slice_one_pr
-- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. The next slice is `hybrid-pack`, cut from `dev`.
+- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. The next slice is `latent-export`, cut from `dev`.
 - **design:** [docs/design.md](../../docs/design.md)
 
-The find, search, symbols, mcp, agent-install, fast-index, mmap-store, rebrand, tokens-bpe, embed-runtime, vector-store, and ort-session slices are merged into `dev`. ort-session landed in pull request #17.
+The find, search, symbols, mcp, agent-install, fast-index, mmap-store, rebrand, tokens-bpe, embed-runtime, vector-store, ort-session, and hybrid-pack slices are merged into `dev`. hybrid-pack landed in pull request #18.
 
 A slice is demonstrable from the CLI before the next slice exists. Commits inside a slice stay around five or six files. Tests are `go test ./...`. Tree-sitter tests that would download a grammar must use a fake downloader. `go test -tags notreesitter ./...` stays on the regex outline and does not open the network.
 
@@ -189,7 +189,7 @@ Verify t27 with `go test -v -race -tags notreesitter ./internal/embed` and `go t
 
 ## hybrid-pack
 
-In progress on `hybrid-pack`. One pull request into `dev`. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) section "Indexing phase & hybrid retrieval" and [docs/design/08-tokens.md](../../docs/design/08-tokens.md) section "Frontier context packing".
+Merged into `dev` in pull request #18. Spec: [docs/design/07-embeddings.md](../../docs/design/07-embeddings.md) section "Indexing phase & hybrid retrieval" and [docs/design/08-tokens.md](../../docs/design/08-tokens.md) section "Frontier context packing".
 
 Fuse `vectors.bin` similarity, trigram and fuzzy hits, and Personalized PageRank over `calls` and `imports` in `phonon pack`, `phonon search --semantic`, and MCP `pack_context`. Tests call `FakeBackend` or search an in-memory `vectors.Set`. This slice does not download a model. `phonon tokens --format vec` stays in `latent-export`.
 
@@ -216,4 +216,4 @@ Verify t30 with `go test -tags notreesitter ./internal/vectors`. Verify t31 with
 
 ## latent-export
 
-Add `phonon tokens --format vec` to serve `[N, D]` FP16/INT8 soft-token embedding tensors over the socket or read-only shared `mmap` under `<root>/.phonon/tmp/`.
+Next slice. Cut the branch from `dev`. One pull request into `dev`. Add `phonon tokens --format vec` to serve `[N, D]` FP16/INT8 soft-token embedding tensors over the socket or read-only shared `mmap` under `<root>/.phonon/tmp/`. Tasks are not written yet.
