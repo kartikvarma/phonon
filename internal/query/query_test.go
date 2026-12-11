@@ -30,6 +30,23 @@ func TestEnsureDoesNotFollowStateDirSymlink(t *testing.T) {
 	}
 }
 
+func TestFormatSearchSemanticEmptyAndFields(t *testing.T) {
+	empty := FormatSearch(Response{OK: true, Semantic: true}, false, nil)
+	if !strings.Contains(empty, "count: 0") || !strings.Contains(empty, "--semantic") || strings.Contains(empty, "--glob") {
+		t.Fatalf("empty semantic\n%s", empty)
+	}
+	full := FormatSearch(Response{OK: true, Semantic: true, Hits: []Hit{{
+		Path: "a.go", Line: 2, Kind: "func", Name: "Alpha", Symbol: 9,
+	}}}, true, []string{"symbol"})
+	if !strings.Contains(full, "kind,name,symbol") || !strings.Contains(full, "a.go,2,func,Alpha,9") {
+		t.Fatalf("fields\n%s", full)
+	}
+	trigram := FormatSearch(Response{OK: true}, false, nil)
+	if strings.Contains(trigram, "--semantic") {
+		t.Fatalf("trigram\n%s", trigram)
+	}
+}
+
 func TestEscapeTOONAndFormatPackQuoting(t *testing.T) {
 	cases := []struct {
 		name string

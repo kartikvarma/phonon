@@ -1,6 +1,7 @@
 package tokens
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -58,5 +59,65 @@ func TestRank(t *testing.T) {
 	}
 	if Rank(snap, nil, nil, "verifytoken") != nil {
 		t.Fatal("name match is case-sensitive")
+	}
+}
+
+func TestRankMatchStrengthAndStaleHits(t *testing.T) {
+	leaf := symbols.ID(1, 1)
+	hub := symbols.ID(2, 1)
+	pad := symbols.ID(9, 1)
+	fileSym := symbols.ID(3, 0)
+	files := make([]store.FileRecord, 0, 9)
+	for id := uint32(1); id <= 9; id++ {
+		files = append(files, store.FileRecord{ID: id, Path: fmt.Sprintf("f%d.go", id)})
+	}
+	view := &store.Snapshot{
+		Files: files,
+		Symbols: []store.Symbol{
+			{ID: leaf, FileID: 1, Name: "Leaf", Kind: "func", StartLine: 2},
+			{ID: hub, FileID: 2, Name: "Hub", Kind: "func", StartLine: 2},
+			{ID: pad, FileID: 9, Name: "Pad", Kind: "func", StartLine: 2},
+			{ID: fileSym, FileID: 3, Name: "f3.go", Kind: "file", StartLine: 1},
+			{ID: symbols.ID(1, 0), FileID: 1, Name: "f1.go", Kind: "file", StartLine: 1},
+		},
+	}
+	for id := uint32(3); id <= 8; id++ {
+		view.Edges = append(view.Edges, store.Edge{Kind: "calls", From: symbols.ID(id, 1), To: hub})
+	}
+
+	fused := Rank(view, []RankInput{{SymbolID: leaf, FileID: 1}, {SymbolID: hub, FileID: 2}}, nil, "nope")
+	if len(fused) < 2 || fused[0].SymbolID != leaf || fused[1].SymbolID != hub {
+		t.Fatalf("strength order %+v", fused)
+	}
+	if fused[1].PageRank <= fused[0].PageRank {
+		t.Fatalf("hub pagerank %v leaf %v", fused[1].PageRank, fused[0].PageRank)
+	}
+
+	stale := Rank(view, []RankInput{{SymbolID: symbols.ID(50, 1), FileID: 50}, {SymbolID: hub, FileID: 2}}, nil, "nope")
+	if len(stale) == 0 || stale[0].SymbolID != hub || math.Abs(stale[0].RRF-1.0/61) > 1e-12 {
+		t.Fatalf("stale rank %+v", stale)
+	}
+	fileRow := Rank(view, []RankInput{{SymbolID: symbols.ID(1, 0), FileID: 1}, {SymbolID: hub, FileID: 2}}, nil, "nope")
+	if len(fileRow) == 0 || fileRow[0].SymbolID != hub || math.Abs(fileRow[0].RRF-1.0/61) > 1e-12 {
+		t.Fatalf("file symbol consumed a rank %+v", fileRow)
+	}
+
+	window := Rank(view, []RankInput{{SymbolID: 0, FileID: 3}}, nil, "nope")
+	if len(window) == 0 || window[0].SymbolID != fileSym {
+		t.Fatalf("window %+v", window)
+	}
+
+	named := Rank(view, []RankInput{{SymbolID: pad, FileID: 9}, {SymbolID: hub, FileID: 2}}, nil, "Leaf")
+	leafAt, hubAt := -1, -1
+	for i, row := range named {
+		switch row.SymbolID {
+		case leaf:
+			leafAt = i
+		case hub:
+			hubAt = i
+		}
+	}
+	if leafAt < 0 || hubAt < 0 || leafAt > hubAt {
+		t.Fatalf("name vs weaker vector %+v", named)
 	}
 }

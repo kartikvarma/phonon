@@ -180,7 +180,7 @@ func (s *Server) callTool(params json.RawMessage) (any, int, string) {
 		Op: op, Query: args.Query, Scope: args.Scope, Limit: args.Limit, Path: args.Path,
 		Regex: args.Regex, Case: args.Case, Word: args.Word, Glob: args.Glob, PerFile: args.PerFile,
 		Partial: args.Partial, Line: args.Line, Depth: args.Depth, Budget: args.Budget, Direction: args.Direction,
-		Tokenizer: args.Tokenizer, Prune: args.Prune, Focal: args.Focal,
+		Tokenizer: args.Tokenizer, Prune: args.Prune, Focal: args.Focal, Semantic: args.Semantic,
 	})
 	if err != nil {
 		return toolBody(query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}), true), 0, ""
@@ -211,6 +211,7 @@ type toolArgs struct {
 	Tokenizer string          `json:"tokenizer"`
 	Prune     bool            `json:"prune"`
 	Focal     int             `json:"focal"`
+	Semantic  bool            `json:"semantic"`
 }
 
 func render(name string, resp query.Response, args toolArgs) string {
@@ -297,7 +298,7 @@ func toolList() []map[string]any {
 			"partial": prop("boolean"), "line": prop("integer"), "depth": prop("integer"),
 			"budget": prop("integer"), "direction": prop("string"), "full": prop("boolean"),
 			"fields": prop("string"), "tokenizer": prop("string"), "prune": prop("boolean"),
-			"focal": prop("integer"),
+			"focal": prop("integer"), "semantic": prop("boolean"),
 		},
 	}
 	out := make([]map[string]any, len(order))

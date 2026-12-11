@@ -197,6 +197,16 @@ func TestSearch(t *testing.T) {
 	if _, err := empty.Search(make([]float32, 4), 1); err == nil || err.Error() != "vector width 4, want 8" {
 		t.Fatalf("width: %v", err)
 	}
+	nan := make([]float32, dims)
+	nan[0] = float32(math.NaN())
+	if _, err := empty.Search(nan, 1); err == nil || err.Error() != "non-finite vector component" {
+		t.Fatalf("nan: %v", err)
+	}
+	inf := make([]float32, dims)
+	inf[0] = float32(math.Inf(1))
+	if _, err := empty.Search(inf, 1); err == nil || err.Error() != "non-finite vector component" {
+		t.Fatalf("inf: %v", err)
+	}
 
 	exact := append([]float32(nil), query...)
 	tilted := []float32{1, 0.5, 0, 0, 0, 0, 0, 0}

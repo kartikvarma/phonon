@@ -163,6 +163,16 @@ func TestSearchTOONEmptyAndFull(t *testing.T) {
 		t.Fatalf("semantic\n%s", out.String())
 	}
 	out.Reset()
+	code = Run([]string{"search", "missing", "--semantic", "--root", root}, &out)
+	if code != 0 || !strings.Contains(out.String(), "count: 0") || !strings.Contains(out.String(), "--semantic") {
+		t.Fatalf("empty semantic exit %d\n%s", code, out.String())
+	}
+	out.Reset()
+	code = Run([]string{"search", "Widget", "--semantic", "--fields", "symbol", "--root", root}, &out)
+	if code != 0 || !strings.Contains(out.String(), "kind,name,symbol") {
+		t.Fatalf("semantic fields exit %d\n%s", code, out.String())
+	}
+	out.Reset()
 	code = Run([]string{"search", "hmac", "--nope"}, &out)
 	if code != 2 || !strings.Contains(out.String(), "error: unknown_flag") {
 		t.Fatalf("exit %d\n%s", code, out.String())

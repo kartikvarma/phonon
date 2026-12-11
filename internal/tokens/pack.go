@@ -137,20 +137,27 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 		fileIDs = append(fileIDs, f.ID)
 	}
 
-	lexHits := lexicalHits(ctx, opts.Root, view, queryStr)
+	lex, _ := LexicalHits(ctx, opts.Root, view, queryStr, LexOpts{MaxFiles: 50, MaxPerFile: 10})
 	vecHits := make([]RankInput, 0, len(vectors))
+	appliedID := map[uint64]bool{}
 	for _, hit := range vectors {
-		if hit.SymbolID == 0 {
-			continue
+		id := hit.SymbolID
+		if id == 0 {
+			id = symbols.ID(hit.FileID, 0)
+		}
+		if id != 0 {
+			appliedID[id] = true
 		}
 		vecHits = append(vecHits, RankInput{SymbolID: hit.SymbolID, FileID: hit.FileID})
 	}
-	ranked := Rank(view, vecHits, lexHits, queryStr)
-	seeds := map[uint32]float64{}
+	ranked, fileRank := rankWithFiles(view, vecHits, lex.Hits, queryStr)
+	partial = true
 	for _, row := range ranked {
-		seeds[row.FileID] = 10
+		if appliedID[row.SymbolID] {
+			partial = false
+			break
+		}
 	}
-	fileRank := symbols.RankFiles(view, seeds)
 
 	byID := make(map[uint64]store.Symbol, len(view.Symbols))
 	byFile := make(map[uint32][]store.Symbol, len(view.Files))
@@ -177,7 +184,7 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 	var candidates []scoredSym
 	for _, row := range ranked {
 		sym, ok := byID[row.SymbolID]
-		if !ok || sym.Kind == "file" {
+		if !ok {
 			continue
 		}
 		candidates = append(candidates, scoredSym{sym: sym, path: pathOf[sym.FileID]})
@@ -561,9 +568,11 @@ func extractSymbolCode(sym store.Symbol, relPath string, fileSyms []store.Symbol
 	end := sym.EndLine
 	if !sym.SpanKnown || end < start {
 		end = start + maxFallbackLines - 1
-		for _, other := range fileSyms {
-			if other.StartLine > start && other.StartLine-1 < end {
-				end = other.StartLine - 1
+		if sym.Kind != "file" {
+			for _, other := range fileSyms {
+				if other.StartLine > start && other.StartLine-1 < end {
+					end = other.StartLine - 1
+				}
 			}
 		}
 	}
@@ -663,31 +672,72 @@ func truncateToTokens(tok Tokenizer, text string, maxTokens int) string {
 	return s
 }
 
-func lexicalHits(ctx context.Context, root string, view *store.Snapshot, queryStr string) []RankInput {
-	var hits []RankInput
+// LexOpts narrows the lexical half of a hybrid query.
+type LexOpts struct {
+	Regex         bool
+	CaseSensitive bool
+	Word          bool
+	Glob          string
+	MaxFiles      int
+	MaxPerFile    int
+}
+
+// Lexical is the symbol list behind pack and semantic search.
+type Lexical struct {
+	Hits      []RankInput
+	Partial   bool
+	Scanned   bool
+	Truncated bool
+}
+
+// LexicalHits returns trigram hits for the longest term, then fuzzy name matches.
+// A regex query skips the fuzzy pass. Case and word queries keep it, but only
+// for names that obey those flags.
+func LexicalHits(ctx context.Context, root string, view *store.Snapshot, queryStr string, opt LexOpts) (Lexical, error) {
+	var out Lexical
+	if view == nil {
+		return out, nil
+	}
 	seen := map[uint64]bool{}
-	if root != "" && view.Phase != "" && view.Phase != "walking" {
-		if lexQuery := longestSearchTerm(queryStr, queryTerms(queryStr)); lexQuery != "" {
-			res, err := search.Search(ctx, root, view, search.Opts{
-				Query:      lexQuery,
-				MaxFiles:   50,
-				MaxPerFile: 10,
-				Symbols:    view.Symbols,
-			})
-			if err == nil {
-				byPath := make(map[string]uint32, len(view.Files))
-				for _, file := range view.Files {
-					byPath[file.Path] = file.ID
-				}
-				for _, hit := range res.Hits {
-					if hit.SymbolID == 0 || seen[hit.SymbolID] {
-						continue
-					}
-					seen[hit.SymbolID] = true
-					hits = append(hits, RankInput{SymbolID: hit.SymbolID, FileID: byPath[hit.Path]})
-				}
-			}
+	searchQuery := strings.TrimSpace(queryStr)
+	if !opt.Regex {
+		searchQuery = longestSearchTerm(queryStr, queryTerms(queryStr))
+	}
+	if root != "" && view.Phase != "" && view.Phase != "walking" && searchQuery != "" {
+		res, err := search.Search(ctx, root, view, search.Opts{
+			Query:         searchQuery,
+			Regex:         opt.Regex,
+			CaseSensitive: opt.CaseSensitive,
+			Word:          opt.Word,
+			Glob:          opt.Glob,
+			MaxFiles:      opt.MaxFiles,
+			MaxPerFile:    opt.MaxPerFile,
+			Symbols:       view.Symbols,
+		})
+		if err != nil {
+			return Lexical{}, err
 		}
+		out.Partial = res.Partial
+		out.Scanned = res.Scanned
+		out.Truncated = res.Truncated
+		byPath := make(map[string]uint32, len(view.Files))
+		for _, file := range view.Files {
+			byPath[file.Path] = file.ID
+		}
+		for _, hit := range res.Hits {
+			if hit.SymbolID == 0 || seen[hit.SymbolID] {
+				continue
+			}
+			seen[hit.SymbolID] = true
+			out.Hits = append(out.Hits, RankInput{SymbolID: hit.SymbolID, FileID: byPath[hit.Path]})
+		}
+	}
+	if opt.Regex {
+		return out, nil
+	}
+	glob, err := search.CompileGlob(opt.Glob)
+	if err != nil {
+		return Lexical{}, err
 	}
 	type extra struct {
 		sym   store.Symbol
@@ -704,11 +754,15 @@ func lexicalHits(ctx context.Context, root string, view *store.Snapshot, querySt
 		if sym.Kind == "file" || seen[sym.ID] {
 			continue
 		}
-		score, ok := fuzzy.Match(sym.Name, trimmed)
-		if !ok {
+		path := pathOf[sym.FileID]
+		if glob != nil && !glob.MatchString(path) {
 			continue
 		}
-		rows = append(rows, extra{sym, score, pathOf[sym.FileID]})
+		score, ok := fuzzy.Match(sym.Name, trimmed)
+		if !ok || !lexicalNameOK(sym.Name, trimmed, opt) {
+			continue
+		}
+		rows = append(rows, extra{sym, score, path})
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].score != rows[j].score {
@@ -723,9 +777,74 @@ func lexicalHits(ctx context.Context, root string, view *store.Snapshot, querySt
 		return rows[i].sym.ID < rows[j].sym.ID
 	})
 	for _, row := range rows {
-		hits = append(hits, RankInput{SymbolID: row.sym.ID, FileID: row.sym.FileID})
+		out.Hits = append(out.Hits, RankInput{SymbolID: row.sym.ID, FileID: row.sym.FileID})
 	}
-	return hits
+	return out, nil
+}
+
+func lexicalNameOK(name, query string, opt LexOpts) bool {
+	if opt.CaseSensitive && !caseSubseq(name, query) {
+		return false
+	}
+	if opt.Word && !wholeWord(name, query, opt.CaseSensitive) {
+		return false
+	}
+	return true
+}
+
+func caseSubseq(name, query string) bool {
+	i := 0
+	saw := false
+	for _, r := range query {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		saw = true
+		rel := strings.IndexRune(name[i:], r)
+		if rel < 0 {
+			return false
+		}
+		i += rel + len(string(r))
+	}
+	return saw
+}
+
+func wholeWord(name, query string, caseSensitive bool) bool {
+	if !caseSensitive {
+		name = strings.ToLower(name)
+		query = strings.ToLower(query)
+	}
+	ok := false
+	for _, term := range strings.Fields(query) {
+		ok = true
+		if !boundedTerm(name, term) {
+			return false
+		}
+	}
+	return ok
+}
+
+func boundedTerm(name, term string) bool {
+	if term == "" {
+		return false
+	}
+	for i := 0; i+len(term) <= len(name); {
+		rel := strings.Index(name[i:], term)
+		if rel < 0 {
+			return false
+		}
+		start := i + rel
+		end := start + len(term)
+		if (start == 0 || !nameByte(name[start-1])) && (end == len(name) || !nameByte(name[end])) {
+			return true
+		}
+		i = start + 1
+	}
+	return false
+}
+
+func nameByte(b byte) bool {
+	return b == '_' || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
 func queryTerms(q string) []string {

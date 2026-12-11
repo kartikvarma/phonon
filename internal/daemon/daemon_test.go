@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1390,7 +1391,9 @@ func TestDaemonPackAndSemanticUseVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := mustDaemon(t, root)
+	opens := 0
 	d.openBackend = func(spec embed.ModelSpec) (embed.Backend, error) {
+		opens++
 		return embed.NewFakeBackend(spec)
 	}
 	if err := d.Build(t.Context()); err != nil {
@@ -1447,6 +1450,7 @@ func TestDaemonPackAndSemanticUseVectors(t *testing.T) {
 	d.vecDims = spec.DefaultDims
 	d.mu.Unlock()
 
+	opened := opens
 	after := d.Handle(t.Context(), query.Request{Op: "pack", Query: "Beta"})
 	if !after.OK || after.Pack == nil || len(after.Pack.Focal) == 0 || after.Pack.Focal[0].Name != "Alpha" {
 		t.Fatalf("vector pack %+v", after.Pack)
@@ -1458,6 +1462,202 @@ func TestDaemonPackAndSemanticUseVectors(t *testing.T) {
 	plain := d.Handle(t.Context(), query.Request{Op: "search", Query: "Beta"})
 	if !plain.OK || len(plain.Hits) == 0 || plain.Hits[0].Name != "" || plain.Hits[0].Mid != "Beta" {
 		t.Fatalf("trigram %+v", plain.Hits)
+	}
+	if opens-opened > 1 {
+		t.Fatalf("backend opened %d times across pack and semantic search", opens-opened)
+	}
+}
+
+func TestSemanticGlobPhraseAndTruncation(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc AuthGo() {}\nfunc VerifyToken() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "b.py"), []byte("def AuthGo():\n    pass\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	open := d.Handle(t.Context(), query.Request{Op: "search", Query: "AuthGo", Semantic: true})
+	sawPy := false
+	for _, hit := range open.Hits {
+		if hit.Path == "b.py" {
+			sawPy = true
+		}
+	}
+	if !open.OK || !sawPy {
+		t.Fatalf("fixture %+v", open.Hits)
+	}
+	globbed := d.Handle(t.Context(), query.Request{Op: "search", Query: "AuthGo", Semantic: true, Glob: "*.go"})
+	if !globbed.OK || len(globbed.Hits) == 0 {
+		t.Fatalf("glob %+v", globbed.Hits)
+	}
+	for _, hit := range globbed.Hits {
+		if hit.Path != "a.go" {
+			t.Fatalf("glob leaked %+v", globbed.Hits)
+		}
+	}
+	short := d.Handle(t.Context(), query.Request{Op: "search", Query: "x", Semantic: true})
+	if !short.OK || !short.Scanned || !short.Semantic {
+		t.Fatalf("scanned %+v", short)
+	}
+	cut := d.Handle(t.Context(), query.Request{Op: "search", Query: "AuthGo", Semantic: true, Limit: 1})
+	if !cut.OK || !cut.Truncated || len(cut.Hits) != 1 {
+		t.Fatalf("truncated %+v hits %d", cut.Truncated, len(cut.Hits))
+	}
+	phrase := d.Handle(t.Context(), query.Request{Op: "search", Query: "verify token", Semantic: true})
+	if !phrase.OK || len(phrase.Hits) == 0 || phrase.Hits[0].Name != "VerifyToken" {
+		t.Fatalf("phrase %+v", phrase.Hits)
+	}
+}
+
+func TestSemanticCaseAndWordSkipLooseFuzzy(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc Alpha() {}\nfunc AlphaBeta() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	plain := d.Handle(t.Context(), query.Request{Op: "search", Query: "alpha", Semantic: true})
+	if !hasName(plain.Hits, "Alpha") || !hasName(plain.Hits, "AlphaBeta") {
+		t.Fatalf("plain %+v", plain.Hits)
+	}
+	cased := d.Handle(t.Context(), query.Request{Op: "search", Query: "alpha", Semantic: true, Case: true})
+	if hasName(cased.Hits, "Alpha") || hasName(cased.Hits, "AlphaBeta") {
+		t.Fatalf("case %+v", cased.Hits)
+	}
+	word := d.Handle(t.Context(), query.Request{Op: "search", Query: "Alpha", Semantic: true, Word: true})
+	if !hasName(word.Hits, "Alpha") || hasName(word.Hits, "AlphaBeta") {
+		t.Fatalf("word %+v", word.Hits)
+	}
+}
+
+func hasName(hits []query.Hit, name string) bool {
+	for _, hit := range hits {
+		if hit.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+type closingBackend struct {
+	embed.Backend
+	closes *atomic.Int32
+}
+
+func (b closingBackend) Close() error {
+	b.closes.Add(1)
+	return b.Backend.Close()
+}
+
+func TestBackendClosesWhenModelIsNone(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		return
+	}
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "gemma2")
+	root := filepath.Join(dirs, "repo")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc Alpha() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	var closes atomic.Int32
+	d.openBackend = func(spec embed.ModelSpec) (embed.Backend, error) {
+		b, err := embed.NewFakeBackend(spec)
+		if err != nil {
+			return nil, err
+		}
+		return closingBackend{Backend: b, closes: &closes}, nil
+	}
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	d.backendMu.Lock()
+	resident := d.backend != nil
+	d.backendMu.Unlock()
+	if !resident || closes.Load() != 0 {
+		t.Fatalf("cached backend nil=%v closes=%d", !resident, closes.Load())
+	}
+	if err := embed.SaveConfig(embed.Config{Model: "none", Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PHONON_MODEL", "")
+	resp := d.Handle(t.Context(), query.Request{Op: "pack", Query: "Alpha"})
+	if !resp.OK {
+		t.Fatalf("pack %+v", resp.Error)
+	}
+	d.backendMu.Lock()
+	resident = d.backend != nil
+	d.backendMu.Unlock()
+	if closes.Load() != 1 || resident {
+		t.Fatalf("closes=%d backend nil=%v", closes.Load(), !resident)
+	}
+}
+
+func TestExportTokensDoesNotOpenBackend(t *testing.T) {
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "gemma2")
+	root := filepath.Join(dirs, "repo")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc Alpha() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	opens := 0
+	d.openBackend = func(spec embed.ModelSpec) (embed.Backend, error) {
+		opens++
+		return embed.NewFakeBackend(spec)
+	}
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	d.closeBackend()
+	opens = 0
+	if embed.EmbeddingsEnabled() {
+		spec, err := embed.Lookup("gemma2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var alpha store.Symbol
+		for _, sym := range d.store.View().Symbols {
+			if sym.Name == "Alpha" && sym.Kind == "func" {
+				alpha = sym
+			}
+		}
+		if alpha.ID == 0 {
+			t.Fatal("missing Alpha")
+		}
+		d.mu.Lock()
+		d.vecs = vectors.New(spec.ID, spec.DefaultDims).Swap(vectors.Update{Files: map[uint32][]vectors.Entry{
+			alpha.FileID: {{
+				Record: vectors.Record{Hash: sha256.Sum256([]byte("alpha")), FileID: alpha.FileID, SymbolID: alpha.ID},
+				Vec:    make([]float32, spec.DefaultDims),
+			}},
+		}})
+		d.vecModel = spec.ID
+		d.vecDims = spec.DefaultDims
+		d.mu.Unlock()
+	}
+	resp := d.Handle(t.Context(), query.Request{Op: "tokens", Query: "Alpha"})
+	if !resp.OK {
+		t.Fatalf("tokens %+v", resp.Error)
+	}
+	if opens != 0 {
+		t.Fatalf("tokens opened the backend %d times", opens)
 	}
 }
 

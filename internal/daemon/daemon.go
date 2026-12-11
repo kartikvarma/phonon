@@ -75,6 +75,10 @@ type Daemon struct {
 
 	// Embedding pass state. embedRun serializes passes; the rest is under mu.
 	openBackend      func(embed.ModelSpec) (embed.Backend, error)
+	backendMu        sync.Mutex
+	backend          embed.Backend
+	backendModel     string
+	backendDims      int
 	embedQuiet       time.Duration
 	embedKick        chan struct{}
 	embedRun         sync.Mutex
@@ -137,6 +141,7 @@ func Serve(ctx context.Context, root string) error {
 
 // Serve accepts one JSON frame per connection.
 func (d *Daemon) Serve(ctx context.Context) error {
+	defer d.closeBackend()
 	dirFile, err := openStateDir(d.root)
 	if err != nil {
 		return err
@@ -521,15 +526,17 @@ func (d *Daemon) search(ctx context.Context, req query.Request) query.Response {
 
 func (d *Daemon) semanticSearch(ctx context.Context, req query.Request) query.Response {
 	view := d.store.View()
-	result, err := search.Search(ctx, d.root, view, search.Opts{
-		Query:         req.Query,
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	lex, err := tokens.LexicalHits(ctx, d.root, view, req.Query, tokens.LexOpts{
 		Regex:         req.Regex,
 		CaseSensitive: req.Case,
 		Word:          req.Word,
 		Glob:          req.Glob,
-		MaxFiles:      req.Limit,
+		MaxFiles:      limit,
 		MaxPerFile:    req.PerFile,
-		Symbols:       view.Symbols,
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -537,31 +544,33 @@ func (d *Daemon) semanticSearch(ctx context.Context, req query.Request) query.Re
 		}
 		return d.fail("invalid_query", err.Error())
 	}
-	byPath := make(map[string]uint32, len(view.Files))
+	glob, err := search.CompileGlob(req.Glob)
+	if err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
 	pathOf := make(map[uint32]string, len(view.Files))
 	for _, file := range view.Files {
-		byPath[file.Path] = file.ID
 		pathOf[file.ID] = file.Path
 	}
-	seen := map[uint64]bool{}
-	var lex []tokens.RankInput
-	for _, hit := range result.Hits {
-		if hit.SymbolID == 0 || seen[hit.SymbolID] {
+	vecHits, vecPartial := d.vectorHits(ctx, req.Query)
+	vec := make([]tokens.RankInput, 0, len(vecHits))
+	for _, hit := range vecHits {
+		if glob != nil && !glob.MatchString(pathOf[hit.FileID]) {
 			continue
 		}
-		seen[hit.SymbolID] = true
-		lex = append(lex, tokens.RankInput{SymbolID: hit.SymbolID, FileID: byPath[hit.Path]})
+		vec = append(vec, tokens.RankInput{SymbolID: hit.SymbolID, FileID: hit.FileID})
 	}
-	vecHits, vecPartial := d.vectorHits(ctx, req.Query)
-	vec := make([]tokens.RankInput, len(vecHits))
-	for i, hit := range vecHits {
-		vec[i] = tokens.RankInput{SymbolID: hit.SymbolID, FileID: hit.FileID}
+	ranked := tokens.Rank(view, vec, lex.Hits, req.Query)
+	if glob != nil {
+		filtered := ranked[:0]
+		for _, row := range ranked {
+			if glob.MatchString(pathOf[row.FileID]) {
+				filtered = append(filtered, row)
+			}
+		}
+		ranked = filtered
 	}
-	ranked := tokens.Rank(view, vec, lex, req.Query)
-	limit := req.Limit
-	if limit <= 0 {
-		limit = 200
-	}
+	truncated := lex.Truncated || len(ranked) > limit
 	if limit > len(ranked) {
 		limit = len(ranked)
 	}
@@ -581,7 +590,10 @@ func (d *Daemon) semanticSearch(ctx context.Context, req query.Request) query.Re
 	}
 	resp := d.statusResponse(false)
 	resp.OK = true
-	resp.Partial = result.Partial || vecPartial
+	resp.Partial = lex.Partial || vecPartial
+	resp.Scanned = lex.Scanned
+	resp.Truncated = truncated
+	resp.Semantic = true
 	resp.Hits = hits
 	return resp
 }
@@ -594,10 +606,12 @@ func (d *Daemon) vectorHits(ctx context.Context, text string) ([]tokens.VectorHi
 	}
 	cfg, ok := d.cachedEmbedConfig()
 	if !ok {
+		d.closeBackend()
 		return nil, true
 	}
 	spec, err := embed.Lookup(cfg.Model)
 	if err != nil || spec.ID == "none" || spec.Pooling == "" {
+		d.closeBackend()
 		return nil, true
 	}
 	dims := spec.DefaultDims
@@ -614,11 +628,10 @@ func (d *Daemon) vectorHits(ctx context.Context, text string) ([]tokens.VectorHi
 	if unavailable || set == nil || set.Len() == 0 || model != spec.ID || width != dims {
 		return nil, true
 	}
-	backend, err := d.openBackend(spec)
+	backend, err := d.session(spec)
 	if err != nil {
 		return nil, true
 	}
-	defer backend.Close()
 	vecs, err := backend.Embed(ctx, []string{spec.FormatQuery(text)})
 	if err != nil || len(vecs) != 1 {
 		return nil, true
@@ -632,6 +645,36 @@ func (d *Daemon) vectorHits(ctx context.Context, text string) ([]tokens.VectorHi
 		hits[i] = tokens.VectorHit{SymbolID: hit.SymbolID, FileID: hit.FileID, Score: float64(hit.Score)}
 	}
 	return hits, embedding
+}
+
+// session returns the resident backend for spec, opening it once per model and width.
+func (d *Daemon) session(spec embed.ModelSpec) (embed.Backend, error) {
+	d.backendMu.Lock()
+	defer d.backendMu.Unlock()
+	if d.backend != nil && d.backendModel == spec.ID && d.backendDims == spec.DefaultDims {
+		return d.backend, nil
+	}
+	if d.backend != nil {
+		_ = d.backend.Close()
+		d.backend = nil
+	}
+	backend, err := d.openBackend(spec)
+	if err != nil {
+		return nil, err
+	}
+	d.backend = backend
+	d.backendModel = spec.ID
+	d.backendDims = spec.DefaultDims
+	return backend, nil
+}
+
+func (d *Daemon) closeBackend() {
+	d.backendMu.Lock()
+	defer d.backendMu.Unlock()
+	if d.backend != nil {
+		_ = d.backend.Close()
+		d.backend = nil
+	}
 }
 
 func (d *Daemon) waitSearch(ctx context.Context, partial bool) error {
@@ -1467,6 +1510,7 @@ func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Resp
 	resp.OK = true
 	view := d.store.View()
 	exp := &tokens.TokenExporter{Tokenizer: tok}
+	// nil vectors: latent-export owns tokens --format vec.
 	res, err := exp.Export(ctx, view, nil, req.Query, tokens.ExportOpts{
 		Root:      d.root,
 		Format:    req.Format,
@@ -1773,6 +1817,7 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 	}
 	cfg, ok := d.cachedEmbedConfig()
 	if !ok {
+		d.closeBackend()
 		d.mu.Lock()
 		d.embedUnavailable = false
 		d.mu.Unlock()
@@ -1780,6 +1825,7 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 	}
 	spec, err := embed.Lookup(cfg.Model)
 	if err != nil || spec.ID == "none" || spec.Pooling == "" {
+		d.closeBackend()
 		d.mu.Lock()
 		d.embedUnavailable = false
 		d.mu.Unlock()
@@ -1904,7 +1950,7 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 
 	t0 := time.Now()
 	if len(missing) > 0 {
-		backend, err := d.openBackend(spec)
+		backend, err := d.session(spec)
 		if err != nil {
 			d.logf("WARN stage=embed err=%v", err)
 			d.mu.Lock()
@@ -1913,7 +1959,6 @@ func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
 			d.mu.Unlock()
 			return
 		}
-		defer backend.Close()
 		d.mu.Lock()
 		d.embedding = true
 		d.embedUnavailable = false

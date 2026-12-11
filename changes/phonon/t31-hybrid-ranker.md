@@ -8,7 +8,7 @@
 
 - [x] `tokens.Rank(view, vecHits, lexHits, query) []RankedSymbol` fuses the two lists with reciprocal rank fusion at `k = 60`. A symbol's score is the sum of `1/(60+rank)` for each list that contains it. Rank is the 1-based index of the symbol's first row in that list. Later duplicates in the same list do not add another term.
 - [x] Files that own a fused symbol are seeded at weight 10. A non-file symbol whose `Name` equals a whole `strings.Fields` term of `query` also seeds its file at 10. Every other file stays at 1. File scores come from `symbols.RankFiles` (damping 0.85, 20 iterations, `calls` and `imports` only).
-- [x] The result keeps every non-file symbol that has an RRF score or a whole-term name match. Order is file PageRank descending, RRF descending, path ascending, `StartLine` ascending, then `SymbolID` ascending. A nil view returns nil. Empty hit lists and no whole-term name match return nil.
+- [x] The result keeps every non-file symbol that has an RRF score or a whole-term name match, and a file symbol when a `SymbolID` 0 vector hit names its file. Order is match strength descending, then file PageRank descending, a declaration before a file symbol, path ascending, `StartLine` ascending, then `SymbolID` ascending. Match strength is the RRF score, or `1/61` when a non-file symbol has no RRF score and its name equals a whole query term. A nil view returns nil. Empty hit lists and no whole-term name match return nil.
 - [x] `Rank` does not read `vectors.bin`, call a backend, or change `Pack`.
 
 ## Interfaces this task owns
@@ -35,4 +35,4 @@ Lock `k = 60` with one symbol at vector rank 1 and lexical rank 2: its score is 
 
 `Pack` switches to this order in t32. Until then the hand-tuned score in `pack.go` stays.
 
-Implemented on `hybrid-pack`. `TestRank` locks `1/61 + 1/62`, ignores a duplicate row and a `file` symbol, and checks the pack fixture. Verified with `go test -count=1 -tags notreesitter ./internal/tokens`.
+Implemented on `hybrid-pack`. `TestRank` locks `1/61 + 1/62`, ignores a duplicate row and a `file` symbol, and checks the pack fixture. `TestRankMatchStrengthAndStaleHits` locks strength-before-PageRank, unknown ids, and `SymbolID` 0 file windows. Verified with `go test -count=1 -tags notreesitter ./internal/tokens`.

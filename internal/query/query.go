@@ -168,6 +168,7 @@ type Response struct {
 	Partial   bool          `json:"partial"`
 	Scanned   bool          `json:"scanned,omitempty"`
 	Truncated bool          `json:"truncated"`
+	Semantic  bool          `json:"semantic,omitempty"`
 	Hits      []Hit         `json:"hits,omitempty"`
 	Symbols   []Ref         `json:"symbols,omitempty"`
 	Edges     []Ref         `json:"edges,omitempty"`
@@ -320,8 +321,8 @@ func FormatFind(resp Response, fields []string) string {
 
 // FormatSearch renders a search result. full adds pre, post, and symbol.
 func FormatSearch(resp Response, full bool, fields []string) string {
-	if semanticShape(resp) {
-		return formatSemantic(resp)
+	if resp.Semantic || semanticShape(resp) {
+		return formatSemantic(resp, full, fields)
 	}
 	extra := map[string]bool{}
 	if full {
@@ -382,11 +383,40 @@ func semanticShape(resp Response) bool {
 	return false
 }
 
-func formatSemantic(resp Response) string {
+func formatSemantic(resp Response, full bool, fields []string) string {
+	extra := map[string]bool{}
+	if full {
+		extra["symbol"] = true
+	}
+	for _, field := range fields {
+		switch field {
+		case "pre", "post", "symbol":
+			extra[field] = true
+		}
+	}
 	cols := []string{"path", "line", "kind", "name"}
+	for _, name := range []string{"pre", "post", "symbol"} {
+		if extra[name] {
+			cols = append(cols, name)
+		}
+	}
 	rows := make([][]string, len(resp.Hits))
 	for i, hit := range resp.Hits {
-		rows[i] = []string{hit.Path, fmt.Sprintf("%d", hit.Line), hit.Kind, hit.Name}
+		row := []string{hit.Path, fmt.Sprintf("%d", hit.Line), hit.Kind, hit.Name}
+		for _, name := range []string{"pre", "post", "symbol"} {
+			if !extra[name] {
+				continue
+			}
+			switch name {
+			case "pre":
+				row = append(row, hit.Pre)
+			case "post":
+				row = append(row, hit.Post)
+			case "symbol":
+				row = append(row, fmt.Sprintf("%d", hit.Symbol))
+			}
+		}
+		rows[i] = row
 	}
 	var b strings.Builder
 	b.WriteString(header(resp))

@@ -145,8 +145,14 @@ func (s *Set) Search(query []float32, limit int) ([]Hit, error) {
 	if s == nil || limit < 1 {
 		return nil, nil
 	}
+	defer runtime.KeepAlive(s)
 	if len(query) != s.dims {
 		return nil, fmt.Errorf("vector width %d, want %d", len(query), s.dims)
+	}
+	for _, f := range query {
+		if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+			return nil, fmt.Errorf("non-finite vector component")
+		}
 	}
 	if len(s.rows) == 0 {
 		return nil, nil
@@ -252,6 +258,7 @@ func cmpRecord(a, b Record) int {
 
 // Lookup returns the fp16-decoded vector for a chunk hash.
 func (s *Set) Lookup(hash [32]byte) ([]float32, bool) {
+	defer runtime.KeepAlive(s)
 	i, ok := s.byHash[hash]
 	if !ok {
 		return nil, false

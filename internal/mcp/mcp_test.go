@@ -91,6 +91,19 @@ func TestToolsListAndFindMatchTheCLI(t *testing.T) {
 		t.Fatalf("%+v", searched)
 	}
 
+	semResp, err := query.Call(root, query.Request{Op: "search", Query: "missing", Semantic: true})
+	if err != nil || !semResp.OK {
+		t.Fatalf("semantic %v %+v", err, semResp.Error)
+	}
+	semCall := session.call(7, "tools/call", map[string]any{
+		"name":      "search_text",
+		"arguments": map[string]any{"query": "missing", "semantic": true},
+	})
+	semText := toolText(t, semCall)
+	if semText != query.FormatSearch(semResp, false, nil) || !strings.Contains(semText, "--semantic") {
+		t.Fatalf("mcp\n%s\ncli\n%s", semText, query.FormatSearch(semResp, false, nil))
+	}
+
 	missing := session.call(6, "resources/list", map[string]any{})
 	errObj := object(t, missing, "error")
 	if errObj["code"].(float64) != -32601 {
