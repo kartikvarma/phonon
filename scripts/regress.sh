@@ -3,7 +3,6 @@ set -euo pipefail
 
 bin=""
 model="gemma2"
-offline=0
 cache_dir=""
 report=""
 allow_fallback=0
@@ -18,10 +17,6 @@ while [ $# -gt 0 ]; do
 		model="$2"
 		shift 2
 		;;
-	--offline)
-		offline=1
-		shift
-		;;
 	--cache-dir)
 		cache_dir="$2"
 		shift 2
@@ -35,15 +30,11 @@ while [ $# -gt 0 ]; do
 		shift
 		;;
 	*)
-		printf 'usage: %s [--bin PATH] [--model gemma2|qwen3|none] [--offline] [--cache-dir PATH] [--report PATH] [--allow-fallback]\n' "$0" >&2
+		printf 'usage: %s [--bin PATH] [--model gemma2|qwen3|none] [--cache-dir PATH] [--report PATH] [--allow-fallback]\n' "$0" >&2
 		exit 2
 		;;
 	esac
 done
-
-if [ "$offline" -eq 1 ]; then
-	model="none"
-fi
 
 tmp_base=$(mktemp -d /tmp/phonon-regress.XXXXXX)
 repo="$tmp_base/repo"
@@ -101,11 +92,23 @@ export function authHeader(tok: string): string {
 }
 EOF
 
+if [ "$model" != "none" ]; then
+	"$bin" prefetch --model "$model"
+fi
+
 "$bin" setup --model "$model" --yes
 test -f "$PHONON_CONFIG_DIR/phonon/config.json"
 
 if [ "$model" != "none" ]; then
-	"$bin" prefetch --model "$model"
+	lock_free=0
+	for _ in $(seq 1 200); do
+		if [ ! -e "$PHONON_CACHE_DIR/models/$model.lock" ]; then
+			lock_free=1
+			break
+		fi
+		sleep 0.05
+	done
+	test "$lock_free" -eq 1
 fi
 
 "$bin" status --root "$repo" | grep -q "phase:"
@@ -145,7 +148,7 @@ test -n "$ready_json"
 "$bin" search VerifyToken --root "$repo" | grep -q "auth.go"
 "$bin" search VerifyToken --semantic --root "$repo" | grep -q "VerifyToken"
 "$bin" define VerifyToken --root "$repo" | grep -q "auth.go"
-"$bin" callers VerifyToken --root "$repo" | grep -q "phase: ready"
+"$bin" callers VerifyToken --root "$repo" | grep -q "^edges\["
 "$bin" map VerifyToken --root "$repo" | grep -q "VerifyToken"
 "$bin" pack VerifyToken --root "$repo" | grep -q "focal\["
 
@@ -217,7 +220,8 @@ if [ "$model" != "none" ] && [ "$allow_fallback" -eq 0 ]; then
 	reused_ok=0
 	for _ in $(seq 1 60); do
 		if [ "$(grep -c 'phase=embedding' "$repo/.phonon/daemon.log" 2>/dev/null || echo 0)" -ge 2 ]; then
-			if grep 'phase=embedding' "$repo/.phonon/daemon.log" | tail -n 1 | grep -q 'reused='; then
+			reused=$(grep 'phase=embedding' "$repo/.phonon/daemon.log" | tail -n 1 | sed -n 's/.*reused=\([0-9][0-9]*\).*/\1/p')
+			if [ "${reused:-0}" -gt 0 ]; then
 				reused_ok=1
 				break
 			fi

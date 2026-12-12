@@ -49,25 +49,32 @@ jobs:
         with:
           path: ~/.cache/phonon
           key: phonon-regress-linux-${{ inputs.model || 'gemma2' }}-${{ hashFiles('internal/embed/artifacts.go') }}
-      - name: Build Linux binary
-        run: go build -tags notreesitter -o /tmp/phonon-linux ./cmd/phonon
+      - name: Build Linux binary and regression image
+        run: |
+          go build -tags notreesitter -o /tmp/phonon-linux ./cmd/phonon
+          docker build -t phonon-regress:24.04 - <<'EOF'
+          FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates python3 libstdc++6 libgomp1 && rm -rf /var/lib/apt/lists/*
+          EOF
       - name: Run regression in ${{ matrix.tier.name }} cgroup tier (${{ matrix.tier.mem }} RAM, ${{ matrix.tier.cpus }} CPU)
         run: |
-          mkdir -p "$HOME/.cache/phonon"
+          mkdir -p "$HOME/.cache/phonon" /tmp/regress-out
           docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
             --memory="${{ matrix.tier.mem }}" \
             --cpus="${{ matrix.tier.cpus }}" \
             -v "$PWD/scripts/regress.sh:/regress.sh:ro" \
             -v "/tmp/phonon-linux:/usr/local/bin/phonon:ro" \
             -v "$HOME/.cache/phonon:/cache" \
-            -v "$PWD:/out" \
-            ubuntu:24.04 \
-            bash -c "apt-get update -qq && apt-get install -y -qq ca-certificates python3 libstdc++6 libgomp1 >/dev/null && bash /regress.sh --bin /usr/local/bin/phonon --model '${{ inputs.model || 'gemma2' }}' --cache-dir /cache --report '/out/regress-linux-${{ matrix.tier.name }}.json'"
+            -v "/tmp/regress-out:/out" \
+            phonon-regress:24.04 \
+            bash /regress.sh --bin /usr/local/bin/phonon --model "${{ inputs.model || 'gemma2' }}" --cache-dir /cache --report "/out/regress-linux-${{ matrix.tier.name }}.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: regress-linux-${{ matrix.tier.name }}
-          path: regress-linux-${{ matrix.tier.name }}.json
+          path: /tmp/regress-out/regress-linux-${{ matrix.tier.name }}.json
           if-no-files-found: ignore
 
   macos-arm64:
