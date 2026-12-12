@@ -187,6 +187,18 @@ slices:
         status: done
         path: changes/phonon/t32-hybrid-query.md
   - id: latent-export
-    status: proposed
-    interfaces: [TokenExporter, QueryTokens]
-    tasks: []
+    status: done
+    interfaces: [VectorStore, TokenExporter, QueryTokens]
+    tasks:
+      - id: t33
+        title: "Raw fp16 and int8 tensor gather from vectors.bin"
+        status: done
+        path: changes/phonon/t33-vector-gather.md
+      - id: t34
+        title: "TokenExporter --format vec selection and tensor assembly"
+        status: done
+        path: changes/phonon/t34-token-exporter-vec.md
+      - id: t35
+        title: "Wire schema, TOON format, tmp mmap spillover, and CLI tests"
+        status: done
+        path: changes/phonon/t35-latent-wire-and-tmp.md

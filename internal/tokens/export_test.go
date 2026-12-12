@@ -2,6 +2,9 @@ package tokens
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -88,11 +91,25 @@ func TestExportFormatValidationAndEmptyQuery(t *testing.T) {
 	root, snap := buildPackFixture(t)
 	exp := &TokenExporter{Tokenizer: Default()}
 
+	vecEmpty, err := exp.Export(context.Background(), snap, nil, "VerifyToken", ExportOpts{
+		Root:   root,
+		Format: "vec",
+	})
+	if err != nil {
+		t.Fatalf("empty vec Export error: %v", err)
+	}
+	if vecEmpty.Format != "vec" || vecEmpty.DType != "fp16" || !vecEmpty.Partial {
+		t.Fatalf("empty vec meta = %+v", vecEmpty)
+	}
+	if !reflect.DeepEqual(vecEmpty.Shape, []uint32{0, 0}) || vecEmpty.Spans == nil || len(vecEmpty.Spans) != 0 {
+		t.Fatalf("empty vec shape/spans = %+v", vecEmpty)
+	}
 	if _, err := exp.Export(context.Background(), snap, nil, "VerifyToken", ExportOpts{
 		Root:   root,
 		Format: "vec",
+		DType:  "bf16",
 	}); err == nil {
-		t.Fatal("expected error for --format vec before vector-store")
+		t.Fatal("expected error for unsupported dtype")
 	}
 	if _, err := exp.Export(context.Background(), snap, nil, "VerifyToken", ExportOpts{
 		Root:   root,
@@ -240,5 +257,176 @@ func TestExportPreservesRankPriorityAndCanonicalHashes(t *testing.T) {
 		if !reflect.DeepEqual(got.IDs, base.IDs) {
 			t.Fatalf("run %d IDs drifted: %v vs %v", i, got.IDs, base.IDs)
 		}
+	}
+}
+
+type fakeVecSource struct {
+	dims   int
+	chunks []VecChunk
+	byHash map[[32]byte]int
+}
+
+func newFakeVecSource(dims int, chunks []VecChunk) fakeVecSource {
+	byHash := make(map[[32]byte]int, len(chunks))
+	for i, ch := range chunks {
+		byHash[ch.Hash] = i
+	}
+	return fakeVecSource{dims: dims, chunks: chunks, byHash: byHash}
+}
+
+func (f fakeVecSource) Dims() int { return f.dims }
+
+func (f fakeVecSource) Chunks() []VecChunk { return append([]VecChunk(nil), f.chunks...) }
+
+func (f fakeVecSource) Gather(hashes [][32]byte, dtype string) ([]byte, []float32, error) {
+	switch dtype {
+	case "fp16":
+		out := make([]byte, len(hashes)*f.dims*2)
+		for i, h := range hashes {
+			if _, ok := f.byHash[h]; !ok {
+				return nil, nil, fmt.Errorf("missing %x", h[:4])
+			}
+			for j := range f.dims {
+				out[(i*f.dims+j)*2] = h[j%len(h)]
+				out[(i*f.dims+j)*2+1] = 0x3c
+			}
+		}
+		return out, nil, nil
+	case "int8":
+		out := make([]byte, len(hashes)*f.dims)
+		scales := make([]float32, len(hashes))
+		for i, h := range hashes {
+			if _, ok := f.byHash[h]; !ok {
+				return nil, nil, fmt.Errorf("missing %x", h[:4])
+			}
+			for j := range f.dims {
+				out[i*f.dims+j] = h[j%len(h)]
+			}
+			scales[i] = 0.5
+		}
+		return out, scales, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported dtype: %s", dtype)
+	}
+}
+
+func TestExportVecFP16Int8BudgetAndDeterminism(t *testing.T) {
+	root, snap := buildPackFixture(t)
+	const dims = 8
+	var chunks []VecChunk
+	for _, sym := range snap.Symbols {
+		chunks = append(chunks, VecChunk{
+			Hash:      sha256.Sum256([]byte(sym.Name)),
+			FileID:    sym.FileID,
+			SymbolID:  sym.ID,
+			StartLine: uint32(sym.StartLine),
+			EndLine:   uint32(sym.EndLine),
+		})
+	}
+	set := newFakeVecSource(dims, chunks)
+	exp := &TokenExporter{Tokenizer: Default()}
+
+	verifySym := snap.Symbols[0]
+	vecHits := []VectorHit{{SymbolID: verifySym.ID, FileID: verifySym.FileID, Score: 0.99}}
+
+	fp16Res, err := exp.Export(context.Background(), snap, vecHits, "VerifyToken", ExportOpts{
+		Root:    root,
+		Format:  "vec",
+		DType:   "fp16",
+		Budget:  10,
+		Vectors: set,
+		Model:   "gemma2",
+	})
+	if err != nil {
+		t.Fatalf("fp16 Export: %v", err)
+	}
+	n := len(fp16Res.Spans)
+	if fp16Res.Partial || fp16Res.Model != "gemma2" || fp16Res.DType != "fp16" {
+		t.Fatalf("fp16 meta = %+v", fp16Res)
+	}
+	if !reflect.DeepEqual(fp16Res.Shape, []uint32{uint32(n), dims}) || n < 3 {
+		t.Fatalf("unexpected fp16 shape %v spans=%+v", fp16Res.Shape, fp16Res.Spans)
+	}
+	if len(fp16Res.Tensor) != n*dims*2 || fp16Res.Scales != nil || fp16Res.TokensUsed != n {
+		t.Fatalf("fp16 tensor len=%d scales=%v used=%d", len(fp16Res.Tensor), fp16Res.Scales, fp16Res.TokensUsed)
+	}
+	for i, sp := range fp16Res.Spans {
+		if sp.StartToken != i || sp.EndToken != i+1 || len(sp.ChunkHash) != 64 {
+			t.Fatalf("invalid span[%d] = %+v", i, sp)
+		}
+		if i > 0 {
+			prev := fp16Res.Spans[i-1]
+			if prev.Tier > sp.Tier || (prev.Tier == sp.Tier && prev.ChunkHash > sp.ChunkHash) {
+				t.Fatalf("spans out of deterministic order: %+v then %+v", prev, sp)
+			}
+		}
+	}
+
+	int8Res, err := exp.Export(context.Background(), snap, vecHits, "VerifyToken", ExportOpts{
+		Root:    root,
+		Format:  "vec",
+		DType:   "int8",
+		Budget:  10,
+		Vectors: set,
+		Model:   "gemma2",
+	})
+	if err != nil {
+		t.Fatalf("int8 Export: %v", err)
+	}
+	if len(int8Res.Tensor) != n*dims || len(int8Res.Scales) != n {
+		t.Fatalf("int8 len=%d scales=%d want %d / %d", len(int8Res.Tensor), len(int8Res.Scales), n*dims, n)
+	}
+
+	// Tight budgets 1 and 2 respect soft-token budget and keep Tier 1 focal chunk.
+	one, err := exp.Export(context.Background(), snap, vecHits, "VerifyToken", ExportOpts{
+		Root: root, Format: "vec", Budget: 1, Vectors: set, Model: "gemma2",
+	})
+	if err != nil || len(one.Spans) != 1 || one.Spans[0].SymbolID != verifySym.ID {
+		t.Fatalf("budget=1 got %+v err=%v", one.Spans, err)
+	}
+	two, err := exp.Export(context.Background(), snap, vecHits, "VerifyToken", ExportOpts{
+		Root: root, Format: "vec", Budget: 2, Vectors: set, Model: "gemma2",
+	})
+	if err != nil || len(two.Spans) != 2 {
+		t.Fatalf("budget=2 got %+v err=%v", two.Spans, err)
+	}
+
+	// Shuffled snapshot produces identical tensor bytes and spans.
+	shuffled := *snap
+	shuffled.Symbols = make([]store.Symbol, len(snap.Symbols))
+	for i := range snap.Symbols {
+		shuffled.Symbols[len(snap.Symbols)-1-i] = snap.Symbols[i]
+	}
+	again, err := exp.Export(context.Background(), &shuffled, vecHits, "VerifyToken", ExportOpts{
+		Root: root, Format: "vec", Budget: 10, Vectors: set, Model: "gemma2",
+	})
+	if err != nil {
+		t.Fatalf("shuffled Export: %v", err)
+	}
+	if !reflect.DeepEqual(fp16Res.Tensor, again.Tensor) || !reflect.DeepEqual(fp16Res.Spans, again.Spans) {
+		t.Fatal("exportVec not deterministic across snapshot symbol order")
+	}
+
+	// File-window fallback when symbols lack SpanKnown and vectors have SymbolID == 0.
+	winHash := sha256.Sum256([]byte("auth-window"))
+	winSet := newFakeVecSource(dims, []VecChunk{{
+		Hash: winHash, FileID: 1, SymbolID: 0, StartLine: 1, EndLine: 20,
+	}})
+	outlineSnap := &store.Snapshot{
+		Phase: "ready",
+		Files: []store.FileRecord{{ID: 1, Path: "auth.go", Trigrammed: true, Symbolled: true, Hash: []byte{1}}},
+		Symbols: []store.Symbol{
+			{ID: symbols.ID(1, 0), FileID: 1, Name: "auth.go", Kind: "file", StartLine: 1, EndLine: 20},
+			{ID: verifySym.ID, FileID: 1, Name: "VerifyToken", Kind: "func", StartLine: 4, Sig: "func VerifyToken(tok string) bool"},
+		},
+	}
+	winRes, err := exp.Export(context.Background(), outlineSnap, []VectorHit{{SymbolID: 0, FileID: 1, Score: 0.9}}, "VerifyToken", ExportOpts{
+		Root: root, Format: "vec", Budget: 4, Vectors: winSet, Model: "gemma2",
+	})
+	if err != nil {
+		t.Fatalf("window Export: %v", err)
+	}
+	if len(winRes.Spans) != 1 || winRes.Spans[0].ChunkHash != hex.EncodeToString(winHash[:]) || winRes.Partial {
+		t.Fatalf("window fallback got %+v", winRes)
 	}
 }
