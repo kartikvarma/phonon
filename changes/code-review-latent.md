@@ -15,6 +15,8 @@ Commits:
 15 files changed, 1630 insertions(+), 49 deletions(-).
 Issue counts at first pass: 2 bugs, 1 low, 3 suggestions. Open: all of them.
 
+Second pass reviewed `4759f78` and `4353ea8` on top of `cf3df92`. Working tree was clean at `4353ea8`. Issues 1–6 are resolved and locked by tests. Open now: none. The original descriptions and suggestions are unchanged.
+
 Fix every issue whose status is `open`. Update that issue's status to `resolved` when the change and a test that locks the behavior are in place. Leave the description and suggestion as written so the review record stays intact.
 
 Verify with:
@@ -37,6 +39,8 @@ t33 and t34 match their acceptance criteria. Gather validates dtype, empty hashe
 Two t35 criteria are still open. A budget at the stated maximum of 32768 produces a span table that stays over 4 MiB after the tensor is spilled, and `WriteFrame`'s error is ignored, so the client never receives `tensorPath`. A failed embed pass sets `embedUnavailable` and leaves the last published set in place, and `activeVectors` then answers shape `[0, 0]` instead of exporting those resident rows.
 
 `changes/changes.yml` has the slice at `review` and tasks t33–t35 at `done`. t33 and t34 match the code. t35 should stay open until Issues 1 and 2 are fixed. `docs/design/08-tokens.md` already describes inline versus `tensorPath`. `docs/design/06-query-api.md` still says every response is cut to 4 MiB before framing and does not list the `tokens` operation. `README.md` does not list `tokens`.
+
+Second pass: `spillVecResponse` trims rows until the post-spill JSON fits (`internal/daemon/vectmp.go:46`), `activeVectors` keeps a resident set when `embedUnavailable` is set (`internal/daemon/daemon.go:1564`), spills and cleanup `openat` from a pinned root fd (`internal/daemon/vectmp.go:101`), `tokenizer` and `ids` are no longer `omitempty`, spill uses the marshaled size, and `handleConn` is in the `Serve` wait group. Locking tests passed: `TestExportTokensVecMaxBudgetFrameTrim`, `TestExportTokensVecUsesResidentSetWhenEmbedUnavailable`, `TestWriteVecTmpRejectsMidFlightStateDirSymlinkSwap`, `TestNeedsTensorSpillExactFrameBoundary`, `TestShutdownWaitsForInFlightWriteVecTmpBeforeCleanup`, and `TestFormatTokensVecInlineAndSpilled`. `go test -count=1 -tags notreesitter ./internal/daemon ./internal/tokens ./internal/query ./internal/vectors` passed. Close-out verification also passed: `go vet -tags notreesitter ./...`, `go test -count=1 -race -tags notreesitter ./...`, `go test -count=1 -tags "noembed notreesitter" ./...`, and `go build -tags notreesitter -o phonon ./cmd/phonon`.
 
 ## Issues
 

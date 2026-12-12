@@ -2,7 +2,7 @@
 
 - **id:** phonon
 - **pr_policy:** one_slice_one_pr
-- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. The next slice is `latent-export`, cut from `dev`.
+- **branches:** `main` is production. `dev` is active development. Each slice is one pull request into `dev`. `latent-export` is the last slice. Its pull request targets `dev`.
 - **design:** [docs/design.md](../../docs/design.md)
 
 The find, search, symbols, mcp, agent-install, fast-index, mmap-store, rebrand, tokens-bpe, embed-runtime, vector-store, ort-session, and hybrid-pack slices are merged into `dev`. hybrid-pack landed in pull request #18.
@@ -216,7 +216,7 @@ Verify t30 with `go test -tags notreesitter ./internal/vectors`. Verify t31 with
 
 ## latent-export
 
-Cut the branch from `dev`. One pull request into `dev`. Spec: [docs/design/08-tokens.md](../../docs/design/08-tokens.md) section "Local LLM token & latent export (`phonon tokens`)".
+Review accepted. One pull request into `dev`. Spec: [docs/design/08-tokens.md](../../docs/design/08-tokens.md) section "Local LLM token & latent export (`phonon tokens`)".
 
 Add `phonon tokens --format vec` to serve `[N, D]` `fp16` (default) or `int8` soft-token embedding tensors from `vectors.bin` over the Unix socket inline (when the serialized response fits within `4 MiB`) or via read-only `0600` atomic temp files under `<root>/.phonon/tmp/` for zero-copy `mmap`, with TTL, startup, and shutdown cleanup.
 
