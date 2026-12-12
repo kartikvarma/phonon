@@ -102,7 +102,6 @@ func (s *Set) Records() []Record {
 // Gather packs the raw quantized vectors for hashes in order as contiguous [N, D] bytes.
 // Supported dtypes are "fp16" (little-endian uint16) and "int8" (with per-row float32 scales).
 func (s *Set) Gather(hashes [][32]byte, dtype string) (tensor []byte, scales []float32, err error) {
-	var stride int
 	switch dtype {
 	case "fp16":
 	case "int8":
@@ -116,7 +115,7 @@ func (s *Set) Gather(hashes [][32]byte, dtype string) (tensor []byte, scales []f
 		return nil, nil, fmt.Errorf("empty vector set")
 	}
 	defer runtime.KeepAlive(s)
-	stride = s.dims
+	stride := s.dims
 	if dtype == "fp16" {
 		stride = 2 * s.dims
 	}

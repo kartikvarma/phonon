@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"phonon/internal/store"
-	"phonon/internal/symbols"
 )
 
 // VecChunk is metadata for one stored embedding chunk.
@@ -66,7 +65,6 @@ type TokensResult struct {
 	Spans      []TokenSpan
 	Tensor     []byte
 	Scales     []float32
-	TensorPath string
 }
 
 // TokenExporter turns ranked code chunks into deterministic BPE token sequences or latent tensors.
@@ -203,19 +201,10 @@ func (e *TokenExporter) Export(ctx context.Context, view *store.Snapshot, vecHit
 
 	// Sort surviving chunks strictly by (tier, chunkHash, path, startLine, symbolID) for KV-cache stability.
 	sort.Slice(chunks, func(i, j int) bool {
-		if chunks[i].tier != chunks[j].tier {
-			return chunks[i].tier < chunks[j].tier
-		}
-		if chunks[i].chunkHash != chunks[j].chunkHash {
-			return chunks[i].chunkHash < chunks[j].chunkHash
-		}
-		if chunks[i].path != chunks[j].path {
-			return chunks[i].path < chunks[j].path
-		}
-		if chunks[i].startLine != chunks[j].startLine {
-			return chunks[i].startLine < chunks[j].startLine
-		}
-		return chunks[i].symbolID < chunks[j].symbolID
+		return lessChunkKey(
+			chunks[i].tier, chunks[i].chunkHash, chunks[i].path, chunks[i].startLine, chunks[i].symbolID,
+			chunks[j].tier, chunks[j].chunkHash, chunks[j].path, chunks[j].startLine, chunks[j].symbolID,
+		)
 	})
 
 	ids := make([]uint32, 0, total)
@@ -314,27 +303,7 @@ func (e *TokenExporter) exportVec(ctx context.Context, view *store.Snapshot, vec
 		}
 	}
 
-	lex, _ := LexicalHits(ctx, opts.Root, view, queryStr, LexOpts{MaxFiles: 50, MaxPerFile: 10})
-	vecInputs := make([]RankInput, 0, len(vecHits))
-	appliedID := map[uint64]bool{}
-	for _, hit := range vecHits {
-		id := hit.SymbolID
-		if id == 0 {
-			id = symbols.ID(hit.FileID, 0)
-		}
-		if id != 0 {
-			appliedID[id] = true
-		}
-		vecInputs = append(vecInputs, RankInput{SymbolID: hit.SymbolID, FileID: hit.FileID})
-	}
-	ranked, fileRank := rankWithFiles(view, vecInputs, lex.Hits, queryStr)
-	partial := true
-	for _, row := range ranked {
-		if appliedID[row.SymbolID] {
-			partial = false
-			break
-		}
-	}
+	ranked, fileRank, partial := rankCandidates(ctx, opts.Root, view, vecHits, queryStr)
 
 	chunksForSymbol := func(sym store.Symbol) []VecChunk {
 		if sym.Kind != "file" && len(bySym[sym.ID]) > 0 {
@@ -405,58 +374,7 @@ func (e *TokenExporter) exportVec(ctx context.Context, view *store.Snapshot, vec
 		addRecords(1, recs, t1Cap-len(selected))
 	}
 
-	neighborIDs := map[uint64]bool{}
-	neighborFiles := map[uint32]bool{}
-	for _, edge := range view.Edges {
-		if edge.To == 0 {
-			continue
-		}
-		switch edge.Kind {
-		case "calls":
-			if inTier1[edge.From] && !inTier1[edge.To] {
-				neighborIDs[edge.To] = true
-			}
-			if inTier1[edge.To] && !inTier1[edge.From] {
-				neighborIDs[edge.From] = true
-			}
-		case "imports":
-			fromFile := uint32(edge.From >> 32)
-			toFile := uint32(edge.To >> 32)
-			if tier1Files[fromFile] && toFile != 0 && !tier1Files[toFile] {
-				neighborFiles[toFile] = true
-			}
-			if tier1Files[toFile] && fromFile != 0 && !tier1Files[fromFile] {
-				neighborFiles[fromFile] = true
-			}
-		}
-	}
-	for fid := range neighborFiles {
-		for _, sym := range byFileSyms[fid] {
-			if !inTier1[sym.ID] {
-				neighborIDs[sym.ID] = true
-			}
-		}
-	}
-	var neighborSyms []store.Symbol
-	for id := range neighborIDs {
-		if sym, ok := byID[id]; ok && sym.Kind != "file" && !inTier1[sym.ID] {
-			neighborSyms = append(neighborSyms, sym)
-		}
-	}
-	sort.Slice(neighborSyms, func(i, j int) bool {
-		ri, rj := fileRank[neighborSyms[i].FileID], fileRank[neighborSyms[j].FileID]
-		if ri != rj {
-			return ri > rj
-		}
-		pi, pj := pathOf[neighborSyms[i].FileID], pathOf[neighborSyms[j].FileID]
-		if pi != pj {
-			return pi < pj
-		}
-		if neighborSyms[i].StartLine != neighborSyms[j].StartLine {
-			return neighborSyms[i].StartLine < neighborSyms[j].StartLine
-		}
-		return neighborSyms[i].ID < neighborSyms[j].ID
-	})
+	neighborSyms := neighborSymbols(view, byID, byFileSyms, pathOf, fileRank, inTier1, tier1Files, false)
 
 	t2Cap := budget * neighborPct / 100
 	t2Used := 0
@@ -482,19 +400,10 @@ func (e *TokenExporter) exportVec(ctx context.Context, view *store.Snapshot, vec
 
 	// Sort surviving chunks deterministically by (tier, chunkHash, path, startLine, symbolID).
 	sort.Slice(selected, func(i, j int) bool {
-		if selected[i].tier != selected[j].tier {
-			return selected[i].tier < selected[j].tier
-		}
-		if selected[i].chunkHash != selected[j].chunkHash {
-			return selected[i].chunkHash < selected[j].chunkHash
-		}
-		if selected[i].path != selected[j].path {
-			return selected[i].path < selected[j].path
-		}
-		if selected[i].rec.StartLine != selected[j].rec.StartLine {
-			return selected[i].rec.StartLine < selected[j].rec.StartLine
-		}
-		return selected[i].rec.SymbolID < selected[j].rec.SymbolID
+		return lessChunkKey(
+			selected[i].tier, selected[i].chunkHash, selected[i].path, int(selected[i].rec.StartLine), selected[i].rec.SymbolID,
+			selected[j].tier, selected[j].chunkHash, selected[j].path, int(selected[j].rec.StartLine), selected[j].rec.SymbolID,
+		)
 	})
 
 	hashes := make([][32]byte, len(selected))
@@ -569,4 +478,20 @@ func indexVectorRecords(recs []VecChunk) (bySym map[uint64][]VecChunk, byFile ma
 		sortRecs(fileWindows[k])
 	}
 	return bySym, byFile, fileWindows
+}
+
+func lessChunkKey(t1 int, h1, p1 string, l1 int, s1 uint64, t2 int, h2, p2 string, l2 int, s2 uint64) bool {
+	if t1 != t2 {
+		return t1 < t2
+	}
+	if h1 != h2 {
+		return h1 < h2
+	}
+	if p1 != p2 {
+		return p1 < p2
+	}
+	if l1 != l2 {
+		return l1 < l2
+	}
+	return s1 < s2
 }
