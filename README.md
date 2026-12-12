@@ -2,6 +2,8 @@
 
 A resident Go process that indexes one worktree and answers path, content, and symbol queries through a CLI and an MCP server.
 
+Named after the *phonon* — a quantum of vibration carrying energy through a crystal lattice — reflecting a resident engine that senses file changes and propagates signals across a codebase's symbol graph.
+
 The approved design is in [docs/design.md](docs/design.md). Component specs:
 
 - [Indexer](docs/design/01-indexer.md)

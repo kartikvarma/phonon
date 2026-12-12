@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet (notreesitter)
+        run: go vet -tags notreesitter ./...
+      - name: Unit tests (race, notreesitter)
+        run: go test -count=1 -race -tags notreesitter ./...
+      - name: Unit tests (noembed, notreesitter)
+        run: go test -count=1 -tags "noembed notreesitter" ./...
+      - name: Build variants
+        run: |
+          go build -tags notreesitter -o phonon ./cmd/phonon
+          go build -tags "noembed notreesitter" -o phonon-noembed ./cmd/phonon
+          rm -f phonon phonon-noembed
+      - name: Installer self-test
+        run: bash install-agents.sh --test
+
+  test-treesitter:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet (cgo)
+        run: go vet ./...
+      - name: Unit tests (race, cgo)
+        run: go test -count=1 -race ./...
+      - name: Build default binary
+        run: |
+          go build -o phonon ./cmd/phonon
+          rm -f phonon
+
+  integration:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build phonon
+        run: go build -tags notreesitter -o /tmp/phonon-ci-bin ./cmd/phonon
+      - name: Run offline CLI and MCP smoke test
+        run: |
+          set -euo pipefail
+          tmp_base=$(mktemp -d /tmp/phonon-ci.XXXXXX)
+          repo="$tmp_base/repo"
+          mkdir -p "$repo"
+          export PHONON_CONFIG_DIR="$tmp_base/config"
+          export PHONON_CACHE_DIR="$tmp_base/cache"
+          export PHONON_MODEL=none
+
+          cleanup() {
+            if [ -f "$repo/.phonon/daemon.pid" ]; then
+              kill "$(cat "$repo/.phonon/daemon.pid")" 2>/dev/null || true
+            fi
+            rm -rf "$tmp_base" /tmp/phonon-ci-bin
+          }
+          trap cleanup EXIT
+
+          cat >"$repo/auth.go" <<'EOF'
+          package main
+
+          func VerifyToken(tok string) bool {
+          	return checkSig(tok)
+          }
+
+          func checkSig(tok string) bool {
+          	return len(tok) > 3
+          }
+          EOF
+
+          cat >"$repo/main.go" <<'EOF'
+          package main
+
+          func main() {
+          	_ = VerifyToken("abcd")
+          }
+          EOF
+
+          /tmp/phonon-ci-bin status --root "$repo" | grep -q "phase:"
+          for _ in $(seq 1 100); do
+            if /tmp/phonon-ci-bin status --json --root "$repo" | grep -q '"phase":"ready"'; then
+              break
+            fi
+            sleep 0.05
+          done
+          /tmp/phonon-ci-bin status --json --root "$repo" | grep -q '"phase":"ready"'
+
+          /tmp/phonon-ci-bin find auth --root "$repo" | grep -q "auth.go"
+          /tmp/phonon-ci-bin search VerifyToken --root "$repo" | grep -q "auth.go"
+          /tmp/phonon-ci-bin search VerifyToken --semantic --root "$repo" | grep -q "VerifyToken"
+          /tmp/phonon-ci-bin define VerifyToken --root "$repo" | grep -q "auth.go"
+          /tmp/phonon-ci-bin callers VerifyToken --root "$repo" | grep -q "phase: ready"
+          /tmp/phonon-ci-bin map VerifyToken --root "$repo" | grep -q "VerifyToken"
+          /tmp/phonon-ci-bin pack VerifyToken --root "$repo" | grep -q "focal\["
+          /tmp/phonon-ci-bin tokens VerifyToken --format ids --json --root "$repo" | grep -q '"format":"ids"'
+          /tmp/phonon-ci-bin tokens VerifyToken --format vec --json --root "$repo" | grep -q '"format":"vec"'
+
+          mcp_out=$(printf '%s\n%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"find","arguments":{"query":"auth","scope":"path","limit":10}}}' \
+            | /tmp/phonon-ci-bin mcp --root "$repo")
+          printf '%s\n' "$mcp_out" | grep -q 'pack_context'
+          printf '%s\n' "$mcp_out" | grep -q 'auth.go'
+
+          pid=$(cat "$repo/.phonon/daemon.pid")
+          kill -TERM "$pid"
+          for _ in $(seq 1 100); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              break
+            fi
+            sleep 0.05
+          done
+          test ! -e "$repo/.phonon/daemon.sock"
+          test -z "$(find "$repo/.phonon/tmp" -name 'vec-*.bin' 2>/dev/null || true)"
