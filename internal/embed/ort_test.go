@@ -147,7 +147,7 @@ func TestOpenBackendLifecycleAndFallback(t *testing.T) {
 	dir := t.TempDir()
 	compileFakeORT(t, dir)
 	leakPath := filepath.Join(t.TempDir(), "leaks.txt")
-	body := "mode=3d\ndims=768\nfail_ep=CoreML,CUDA,ROCm,OpenVINO\nleak_log=" + leakPath + "\n"
+	body := "mode=3d\ndims=768\nfail_ep=CoreML,CUDA,MIGraphX,ROCm,OpenVINO\nleak_log=" + leakPath + "\n"
 	writeFakeModel(t, dir, "gemma2", "model_quantized.onnx", body, miniTokenizer)
 
 	var logs []string
@@ -196,6 +196,62 @@ func TestOpenBackendSelectedProvider(t *testing.T) {
 	info := b.Info()
 	if info.Provider != wantProvider || info.Accelerator != acceleratorFor(wantProvider) {
 		t.Fatalf("info = %+v, want provider %s", info, wantProvider)
+	}
+}
+
+func TestAppendExecutionProviderLinuxGPUs(t *testing.T) {
+	if acceleratorFor("MIGraphX") != "gpu" || acceleratorFor("CUDA") != "gpu" || acceleratorFor("ROCm") != "gpu" {
+		t.Fatal("expected gpu accelerator mapping for CUDA, MIGraphX, and ROCm")
+	}
+
+	dir := t.TempDir()
+	libPath := compileFakeORT(t, dir)
+	writeFakeModel(t, dir, "gemma2", "model_quantized.onnx", "mode=3d\ndims=768\nfail_ep=CUDA\n", miniTokenizer)
+
+	api, err := loadORTAPI(libPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env uintptr
+	if err := api.statusErr("CreateEnv", api.createEnv(ortLoggingLevelError, "phonon", &env)); err != nil {
+		t.Fatal(err)
+	}
+	defer api.releaseEnv(env)
+
+	modelPath := filepath.Join(dir, "models", "gemma2", "model_quantized.onnx")
+	for _, tc := range []struct {
+		provider string
+		wantFail bool
+	}{
+		{"CUDA", true},
+		{"MIGraphX", false},
+		{"ROCm", false},
+	} {
+		var opts uintptr
+		if err := api.statusErr("CreateSessionOptions", api.createSessionOptions(&opts)); err != nil {
+			t.Fatal(err)
+		}
+		err := api.appendExecutionProvider(opts, tc.provider)
+		if err != nil {
+			api.releaseSessionOpts(opts)
+			t.Fatalf("appendExecutionProvider(%s): %v", tc.provider, err)
+		}
+		var sess uintptr
+		err = api.statusErr("CreateSession", api.createSession(env, modelPath, opts, &sess))
+		api.releaseSessionOpts(opts)
+		if tc.wantFail {
+			if err == nil || !strings.Contains(err.Error(), tc.provider) {
+				if sess != 0 {
+					api.releaseSession(sess)
+				}
+				t.Fatalf("provider %s CreateSession = %v, want failure", tc.provider, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("provider %s CreateSession = %v", tc.provider, err)
+		}
+		api.releaseSession(sess)
 	}
 }
 

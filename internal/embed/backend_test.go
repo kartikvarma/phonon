@@ -169,8 +169,8 @@ func TestProvidersFor(t *testing.T) {
 	}{
 		{"darwin", "arm64", "CoreML,CPU"},
 		{"darwin", "amd64", "CPU"},
-		{"linux", "amd64", "CUDA,ROCm,OpenVINO,CPU"},
-		{"linux", "arm64", "CUDA,ROCm,OpenVINO,CPU"},
+		{"linux", "amd64", "CUDA,MIGraphX,ROCm,OpenVINO,CPU"},
+		{"linux", "arm64", "CUDA,MIGraphX,ROCm,OpenVINO,CPU"},
 		{"windows", "amd64", "CPU"},
 	}
 	for _, tc := range cases {
