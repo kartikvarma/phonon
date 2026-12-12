@@ -36,33 +36,124 @@ func (d *Daemon) needsTensorSpill(resp query.Response) bool {
 	if d.vecInlineMax > 0 && len(resp.Tokens.Tensor) > d.vecInlineMax {
 		return true
 	}
-	if ((len(resp.Tokens.Tensor)+2)/3)*4+64*1024 > query.MaxFrame {
+	if ((len(resp.Tokens.Tensor)+2)/3)*4 >= query.MaxFrame {
 		return true
 	}
 	body, err := json.Marshal(resp)
 	return err != nil || len(body) > query.MaxFrame
 }
 
+func (d *Daemon) spillVecResponse(resp *query.Response, raw []byte) error {
+	resp.Tokens.Tensor = nil
+	resp.Tokens.TensorPath = filepath.Join(d.root, ".phonon", "tmp", "vec-"+strings.Repeat("0", 32)+".bin")
+	body, err := json.Marshal(*resp)
+	if err != nil || len(body) > query.MaxFrame {
+		if len(resp.Tokens.Shape) < 2 || resp.Tokens.Shape[1] == 0 {
+			return fmt.Errorf("response exceeds frame limit")
+		}
+		origSpans := resp.Tokens.Spans
+		origScales := resp.Tokens.Scales
+		origN := len(origSpans)
+		elemBytes := 2
+		if resp.Tokens.DType == "int8" {
+			elemBytes = 1
+		}
+		rowBytes := int(resp.Tokens.Shape[1]) * elemBytes
+		origPartial := resp.Partial
+		applyCount := func(k int) {
+			resp.Tokens.Spans = origSpans[:k]
+			if origScales != nil {
+				resp.Tokens.Scales = origScales[:k]
+			}
+			resp.Tokens.Shape[0] = uint32(k)
+			resp.Tokens.TokensUsed = k
+			resp.Partial = origPartial || k < origN
+		}
+		lo, hi := 0, origN-1
+		for lo < hi {
+			mid := lo + (hi-lo+1)/2
+			applyCount(mid)
+			b, mErr := json.Marshal(*resp)
+			if mErr == nil && len(b) <= query.MaxFrame {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		if lo == 0 || lo*rowBytes > len(raw) {
+			return fmt.Errorf("response exceeds frame limit")
+		}
+		applyCount(lo)
+		raw = raw[:lo*rowBytes]
+	}
+	path, err := d.writeVecTmp(raw)
+	if err != nil {
+		return err
+	}
+	resp.Tokens.TensorPath = path
+	if body, err := json.Marshal(*resp); err != nil || len(body) > query.MaxFrame {
+		d.unlinkVecTmp(filepath.Base(path))
+		return fmt.Errorf("response exceeds frame limit")
+	}
+	return nil
+}
+
+func (d *Daemon) withRootFD(fn func(rootFD int) error) error {
+	d.rootMu.RLock()
+	if d.rootFile != nil {
+		defer d.rootMu.RUnlock()
+		return fn(int(d.rootFile.Fd()))
+	}
+	d.rootMu.RUnlock()
+
+	fd, err := unix.Open(d.root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), d.root)
+	defer f.Close()
+	return fn(int(f.Fd()))
+}
+
+func openSubdirAt(parentFD int, name string, create bool) (int, error) {
+	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err == unix.ENOENT && create {
+		if mkErr := unix.Mkdirat(parentFD, name, 0o700); mkErr != nil && mkErr != unix.EEXIST {
+			return -1, mkErr
+		}
+		fd, err = unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	}
+	if err != nil {
+		return -1, err
+	}
+	if create {
+		if err := unix.Fchmod(fd, 0o700); err != nil {
+			_ = unix.Close(fd)
+			return -1, err
+		}
+	}
+	return fd, nil
+}
+
+func (d *Daemon) openTmpDirFromRoot(rootFD int, create bool) (*os.File, error) {
+	stateFD, err := openSubdirAt(rootFD, ".phonon", create)
+	if err != nil {
+		return nil, err
+	}
+	stateFile := os.NewFile(uintptr(stateFD), filepath.Join(d.root, ".phonon"))
+	defer stateFile.Close()
+	if create && d.afterStateDirOpen != nil {
+		d.afterStateDirOpen()
+	}
+	tmpFD, err := openSubdirAt(int(stateFile.Fd()), "tmp", create)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(tmpFD), filepath.Join(d.root, ".phonon", "tmp")), nil
+}
+
 func (d *Daemon) writeVecTmp(data []byte) (string, error) {
 	d.cleanupTmp(false)
-	stateDir, err := ensureStateDir(d.root)
-	if err != nil {
-		return "", err
-	}
-	tmpDir := filepath.Join(stateDir, "tmp")
-	if err := ensureDir(tmpDir); err != nil {
-		return "", err
-	}
-	fd, err := unix.Open(tmpDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return "", err
-	}
-	dirFile := os.NewFile(uintptr(fd), tmpDir)
-	defer dirFile.Close()
-	if err := stateDirMatches(dirFile, tmpDir); err != nil {
-		return "", err
-	}
-
 	var rnd [16]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return "", err
@@ -70,85 +161,102 @@ func (d *Daemon) writeVecTmp(data []byte) (string, error) {
 	id := hex.EncodeToString(rnd[:])
 	tmpName := ".vec-" + id + ".tmp"
 	finalName := "vec-" + id + ".bin"
-	dirfd := int(dirFile.Fd())
 
-	tfd, err := unix.Openat(dirfd, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0o600)
+	var outPath string
+	err := d.withRootFD(func(rootFD int) error {
+		dirFile, err := d.openTmpDirFromRoot(rootFD, true)
+		if err != nil {
+			return err
+		}
+		defer dirFile.Close()
+		dirfd := int(dirFile.Fd())
+
+		tfd, err := unix.Openat(dirfd, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0o600)
+		if err != nil {
+			return err
+		}
+		f := os.NewFile(uintptr(tfd), tmpName)
+		removeTmp := true
+		defer func() {
+			if removeTmp {
+				_ = unix.Unlinkat(dirfd, tmpName, 0)
+			}
+		}()
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if d.beforeTmpRename != nil {
+			d.beforeTmpRename()
+		}
+		if err := unix.Renameat(dirfd, tmpName, dirfd, finalName); err != nil {
+			return fmt.Errorf("rename tmp tensor: %w", err)
+		}
+		removeTmp = false
+		outPath = filepath.Join(d.root, ".phonon", "tmp", finalName)
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	f := os.NewFile(uintptr(tfd), tmpName)
-	removeTmp := true
-	defer func() {
-		if removeTmp {
-			_ = unix.Unlinkat(dirfd, tmpName, 0)
+	return outPath, nil
+}
+
+func (d *Daemon) unlinkVecTmp(name string) {
+	_ = d.withRootFD(func(rootFD int) error {
+		tmpFile, err := d.openTmpDirFromRoot(rootFD, false)
+		if err != nil {
+			return err
 		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		return "", err
-	}
-	if err := unix.Renameat(dirfd, tmpName, dirfd, finalName); err != nil {
-		return "", fmt.Errorf("rename tmp tensor: %w", err)
-	}
-	removeTmp = false
-	return filepath.Join(tmpDir, finalName), nil
+		defer tmpFile.Close()
+		return unix.Unlinkat(int(tmpFile.Fd()), name, 0)
+	})
 }
 
 func (d *Daemon) cleanupTmp(all bool) {
-	stateDir := filepath.Join(d.root, ".phonon")
-	sfd, err := unix.Open(stateDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return
-	}
-	stateFile := os.NewFile(uintptr(sfd), stateDir)
-	defer stateFile.Close()
-	if err := stateDirMatches(stateFile, stateDir); err != nil {
-		return
-	}
+	_ = d.withRootFD(func(rootFD int) error {
+		tmpFile, err := d.openTmpDirFromRoot(rootFD, false)
+		if err != nil {
+			return err
+		}
+		defer tmpFile.Close()
 
-	tfd, err := unix.Openat(int(stateFile.Fd()), "tmp", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return
-	}
-	tmpPath := filepath.Join(stateDir, "tmp")
-	tmpFile := os.NewFile(uintptr(tfd), tmpPath)
-	defer tmpFile.Close()
-	if err := stateDirMatches(tmpFile, tmpPath); err != nil {
-		return
-	}
-
-	entries, err := tmpFile.ReadDir(-1)
-	if err != nil {
-		return
-	}
-	ttl := d.tmpTTL()
-	tmpFD := int(tmpFile.Fd())
-	for _, entry := range entries {
-		name := entry.Name()
-		isVec := (strings.HasPrefix(name, "vec-") && strings.HasSuffix(name, ".bin")) ||
-			(strings.HasPrefix(name, ".vec-") && strings.HasSuffix(name, ".tmp"))
-		if !isVec {
-			continue
+		entries, err := tmpFile.ReadDir(-1)
+		if err != nil {
+			return err
 		}
-		var st unix.Stat_t
-		if err := unix.Fstatat(tmpFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			continue
+		ttl := d.tmpTTL()
+		tmpFD := int(tmpFile.Fd())
+		for _, entry := range entries {
+			name := entry.Name()
+			isVec := (strings.HasPrefix(name, "vec-") && strings.HasSuffix(name, ".bin")) ||
+				(strings.HasPrefix(name, ".vec-") && strings.HasSuffix(name, ".tmp"))
+			if !isVec {
+				continue
+			}
+			if all {
+				var st unix.Stat_t
+				if err := unix.Fstatat(tmpFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG {
+					_ = unix.Unlinkat(tmpFD, name, 0)
+				}
+				continue
+			}
+			ffd, err := unix.Openat(tmpFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+			if err != nil {
+				continue
+			}
+			f := os.NewFile(uintptr(ffd), name)
+			info, statErr := f.Stat()
+			_ = f.Close()
+			if statErr == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) >= ttl {
+				_ = unix.Unlinkat(tmpFD, name, 0)
+			}
 		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG {
-			continue
-		}
-		if all {
-			_ = unix.Unlinkat(tmpFD, name, 0)
-			continue
-		}
-		info, err := entry.Info()
-		if err == nil && time.Since(info.ModTime()) >= ttl {
-			_ = unix.Unlinkat(tmpFD, name, 0)
-		}
-	}
+		return nil
+	})
 }
 
 func (d *Daemon) tmpLoop(ctx context.Context) {

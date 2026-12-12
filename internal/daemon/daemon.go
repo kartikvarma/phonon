@@ -91,11 +91,15 @@ type Daemon struct {
 	filesEmbedded    int
 	chunksEmbedded   int
 	embedMs          int64
-	vecs             *vectors.Set
-	vecModel         string
-	vecDims          int
-	vecInlineMax     int
-	vecTmpTTL        time.Duration
+	vecs              *vectors.Set
+	vecModel          string
+	vecDims           int
+	vecInlineMax      int
+	vecTmpTTL         time.Duration
+	rootMu            sync.RWMutex
+	rootFile          *os.File
+	afterStateDirOpen func()
+	beforeTmpRename   func()
 }
 
 // New returns a daemon for root. Root must be a directory.
@@ -145,6 +149,23 @@ func Serve(ctx context.Context, root string) error {
 // Serve accepts one JSON frame per connection.
 func (d *Daemon) Serve(ctx context.Context) error {
 	defer d.closeBackend()
+	rfd, err := unix.Open(d.root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	rootFile := os.NewFile(uintptr(rfd), d.root)
+	d.rootMu.Lock()
+	d.rootFile = rootFile
+	d.rootMu.Unlock()
+	defer func() {
+		d.rootMu.Lock()
+		rf := d.rootFile
+		d.rootFile = nil
+		d.rootMu.Unlock()
+		if rf != nil {
+			_ = rf.Close()
+		}
+	}()
 	dirFile, err := openStateDir(d.root)
 	if err != nil {
 		return err
@@ -198,12 +219,18 @@ func (d *Daemon) Serve(ctx context.Context) error {
 			}
 			return err
 		}
-		go d.handleConn(ctx, conn)
+		d.bg.Add(1)
+		go func(c net.Conn) {
+			defer d.bg.Done()
+			d.handleConn(ctx, c)
+		}(conn)
 	}
 }
 
 func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	var req query.Request
 	if err := query.ReadFrame(conn, &req); err != nil {
 		return
@@ -1534,10 +1561,10 @@ func (d *Daemon) activeVectors() (*vectors.Set, string, bool) {
 	set, embedding, unavailable := d.vecs, d.embedding, d.embedUnavailable
 	model, width := d.vecModel, d.vecDims
 	d.mu.Unlock()
-	if unavailable || set == nil || set.Len() == 0 || model != spec.ID || width != dims {
-		return nil, spec.ID, embedding
+	if set == nil || set.Len() == 0 || model != spec.ID || width != dims {
+		return nil, spec.ID, embedding || unavailable
 	}
-	return set, spec.ID, embedding
+	return set, spec.ID, embedding || unavailable
 }
 
 func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Response {
@@ -1617,12 +1644,9 @@ func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Resp
 			Scales:     res.Scales,
 		}
 		if d.needsTensorSpill(resp) {
-			path, err := d.writeVecTmp(res.Tensor)
-			if err != nil {
+			if err := d.spillVecResponse(&resp, res.Tensor); err != nil {
 				return d.fail("io_error", err.Error())
 			}
-			resp.Tokens.Tensor = nil
-			resp.Tokens.TensorPath = path
 		}
 		return resp
 	}

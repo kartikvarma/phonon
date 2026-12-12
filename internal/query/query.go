@@ -158,11 +158,11 @@ type TokenSpan struct {
 // TokensResult is the wire payload for the tokens operation.
 type TokensResult struct {
 	Format     string      `json:"format"`
-	Tokenizer  string      `json:"tokenizer,omitempty"`
+	Tokenizer  string      `json:"tokenizer"`
 	Model      string      `json:"model,omitempty"`
 	Budget     int         `json:"budget"`
 	TokensUsed int         `json:"tokensUsed"`
-	IDs        []uint32    `json:"ids,omitempty"`
+	IDs        []uint32    `json:"ids"`
 	Spans      []TokenSpan `json:"spans"`
 	DType      string      `json:"dtype,omitempty"`
 	Shape      []uint32    `json:"shape,omitempty"`

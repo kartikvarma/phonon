@@ -1,6 +1,7 @@
 package query
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -183,6 +184,21 @@ func TestFormatTokensVecInlineAndSpilled(t *testing.T) {
 	for _, want := range []string{"partial: true", "shape[2]: 0,0", "spans[0]:", "tensorBytes: 0"} {
 		if !strings.Contains(empty, want) {
 			t.Fatalf("empty vec TOON missing %q:\n%s", want, empty)
+		}
+	}
+
+	rawIDs, err := json.Marshal(TokensResult{
+		Format:    "ids",
+		Tokenizer: "o200k_base",
+		IDs:       []uint32{},
+		Spans:     []TokenSpan{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"tokenizer":"o200k_base"`, `"ids":[]`} {
+		if !strings.Contains(string(rawIDs), want) {
+			t.Fatalf("empty ids JSON missing %q: %s", want, rawIDs)
 		}
 	}
 }
