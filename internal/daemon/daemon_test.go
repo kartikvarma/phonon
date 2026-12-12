@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"phonon/internal/embed"
 	"phonon/internal/mcp"
 	"phonon/internal/query"
@@ -1679,5 +1681,569 @@ func TestDaemonRejectsRelativeTokenizerPath(t *testing.T) {
 		if resp.OK || resp.Error == nil || resp.Error.Code != "invalid_query" {
 			t.Fatalf("%s with relative tokenizer: expected invalid_query, got %+v", op, resp)
 		}
+	}
+}
+
+func TestExportTokensVecInlineAndSpillover(t *testing.T) {
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "none")
+
+	root := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc Alpha() int { return 1 }\nfunc Beta() int { return Alpha() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Model none or -tags noembed returns empty partial success instead of an error.
+	empty := d.Handle(t.Context(), query.Request{Op: "tokens", Query: "Alpha", Format: "vec"})
+	if !empty.OK || !empty.Partial || empty.Tokens == nil {
+		t.Fatalf("expected empty partial success, got %+v", empty)
+	}
+	if empty.Tokens.Format != "vec" || len(empty.Tokens.Shape) != 2 || empty.Tokens.Shape[0] != 0 || empty.Tokens.Shape[1] != 0 || len(empty.Tokens.Spans) != 0 {
+		t.Fatalf("unexpected empty vec tokens: %+v", empty.Tokens)
+	}
+	badFmt := d.Handle(t.Context(), query.Request{Op: "tokens", Query: "Alpha", Format: "bogus"})
+	if badFmt.OK || badFmt.Error == nil || badFmt.Error.Code != "invalid_query" {
+		t.Fatalf("expected invalid_query for bogus format, got %+v", badFmt)
+	}
+	badDType := d.Handle(t.Context(), query.Request{Op: "tokens", Query: "Alpha", Format: "vec", DType: "bf16"})
+	if badDType.OK || badDType.Error == nil || badDType.Error.Code != "invalid_query" {
+		t.Fatalf("expected invalid_query for bogus dtype, got %+v", badDType)
+	}
+
+	// Symlink safety: .phonon/tmp symlinked outside root must be rejected and untouched on cleanup.
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "vec-keep.bin")
+	if err := os.WriteFile(outsideFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpLink := filepath.Join(root, ".phonon", "tmp")
+	if err := os.Symlink(outside, tmpLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.writeVecTmp([]byte("bad")); err == nil {
+		t.Fatal("writeVecTmp followed symlinked .phonon/tmp")
+	}
+	d.cleanupTmp(true)
+	if got, err := os.ReadFile(outsideFile); err != nil || string(got) != "keep" {
+		t.Fatalf("cleanupTmp touched outside file: got=%q err=%v", got, err)
+	}
+	_ = os.Remove(tmpLink)
+
+	if !embed.EmbeddingsEnabled() {
+		return
+	}
+
+	t.Setenv("PHONON_MODEL", "gemma2")
+	spec, err := embed.Lookup("gemma2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2 := mustDaemon(t, root)
+	d2.openBackend = embed.NewFakeBackend
+	if err := d2.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer d2.closeBackend()
+
+	// Inline fp16 and int8 from FakeBackend-built vectors.
+	fp16 := d2.Handle(t.Context(), query.Request{Op: "tokens", Query: "Alpha", Format: "vec"})
+	if !fp16.OK || fp16.Partial || fp16.Tokens == nil {
+		t.Fatalf("inline fp16 = %+v", fp16)
+	}
+	n := fp16.Tokens.Shape[0]
+	dims := fp16.Tokens.Shape[1]
+	if n == 0 || dims != uint32(spec.DefaultDims) || len(fp16.Tokens.Tensor) != int(n*dims*2) || fp16.Tokens.TensorPath != "" {
+		t.Fatalf("unexpected inline fp16 tokens: shape=%v tensor=%d path=%q", fp16.Tokens.Shape, len(fp16.Tokens.Tensor), fp16.Tokens.TensorPath)
+	}
+
+	int8Resp := d2.Handle(t.Context(), query.Request{Op: "tokens", Query: "Alpha", Format: "vec", DType: "int8"})
+	if !int8Resp.OK || int8Resp.Tokens == nil || int8Resp.Tokens.DType != "int8" {
+		t.Fatalf("inline int8 = %+v", int8Resp)
+	}
+	if len(int8Resp.Tokens.Tensor) != int(n*dims) || len(int8Resp.Tokens.Scales) != int(n) {
+		t.Fatalf("int8 len=%d scales=%d want %d/%d", len(int8Resp.Tokens.Tensor), len(int8Resp.Tokens.Scales), n*dims, n)
+	}
+
+	// Forced spillover: verify 0600 permissions and zero-copy unix.Mmap contents.
+	d2.vecInlineMax = 1
+	spilled := d2.Handle(t.Context(), query.Request{Op: "tokens", Query: "Alpha", Format: "vec"})
+	if !spilled.OK || spilled.Tokens == nil || spilled.Tokens.Tensor != nil || spilled.Tokens.TensorPath == "" {
+		t.Fatalf("forced spillover = %+v", spilled)
+	}
+	if !strings.HasPrefix(spilled.Tokens.TensorPath, filepath.Join(root, ".phonon", "tmp")+string(filepath.Separator)) {
+		t.Fatalf("unexpected tensorPath %q", spilled.Tokens.TensorPath)
+	}
+	info, err := os.Stat(spilled.Tokens.TensorPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("tmp tensor stat=%v err=%v", info, err)
+	}
+	f, err := os.Open(spilled.Tokens.TensorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapped, err := unix.Mmap(int(f.Fd()), 0, int(info.Size()), unix.PROT_READ, unix.MAP_SHARED)
+	_ = f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(mapped, fp16.Tokens.Tensor) {
+		_ = unix.Munmap(mapped)
+		t.Fatal("mmap tensor bytes differ from inline fp16 bytes")
+	}
+	_ = unix.Munmap(mapped)
+
+	// Real > 4 MiB spillover over Unix socket with default vecInlineMax (0).
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 768, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	sockRoot := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(sockRoot, "a.go"), []byte("package p\nfunc Alpha() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(sockRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.openBackend = embed.NewFakeBackend
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ctx) }()
+	waitDaemonSocket(t, sockRoot, errc)
+	waitEmbedReady(t, sockRoot)
+
+	var fid uint32
+	for _, rec := range srv.store.View().Files {
+		if rec.Path == "a.go" {
+			fid = rec.ID
+		}
+	}
+	if fid == 0 {
+		t.Fatal("missing a.go file ID")
+	}
+	const bigN = 2048
+	const bigD = 768
+	unit768 := make([]float32, bigD)
+	unit768[0] = 1
+	entries := make([]vectors.Entry, bigN)
+	for i := range entries {
+		var buf [8]byte
+		buf[0], buf[1] = byte(i), byte(i>>8)
+		entries[i] = vectors.Entry{
+			Record: vectors.Record{
+				Hash:      sha256.Sum256(buf[:]),
+				FileID:    fid,
+				SymbolID:  0,
+				StartLine: 1,
+				EndLine:   2,
+			},
+			Vec: unit768,
+		}
+	}
+	bigSet := vectors.New("gemma2", bigD).Swap(vectors.Update{Files: map[uint32][]vectors.Entry{fid: entries}})
+	srv.embedRun.Lock()
+	srv.mu.Lock()
+	srv.vecs = bigSet
+	srv.vecModel = "gemma2"
+	srv.vecDims = bigD
+	srv.mu.Unlock()
+	srv.embedRun.Unlock()
+
+	sockResp, err := query.Call(sockRoot, query.Request{Op: "tokens", Query: "Alpha", Format: "vec", Budget: bigN})
+	if err != nil {
+		t.Fatalf("socket Call: %v", err)
+	}
+	if !sockResp.OK || sockResp.Tokens == nil || sockResp.Tokens.Tensor != nil || sockResp.Tokens.TensorPath == "" {
+		t.Fatalf("expected >4 MiB socket spillover, got %+v", sockResp)
+	}
+	st, err := os.Stat(sockResp.Tokens.TensorPath)
+	if err != nil || st.Size() != bigN*bigD*2 {
+		t.Fatalf("spilled size=%v err=%v want %d", st, err, bigN*bigD*2)
+	}
+
+	cancel()
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExportTokensVecTmpTTLAndShutdownCleanup(t *testing.T) {
+	// Case 1: TTL sweep deletes expired tensor files while daemon stays running.
+	rootTTL := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(rootTTL, "a.go"), []byte("package p\nfunc Alpha() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d1, err := New(rootTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d1.vecTmpTTL = 30 * time.Millisecond
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	err1 := make(chan error, 1)
+	go func() { err1 <- d1.Serve(ctx1) }()
+	waitDaemonSocket(t, rootTTL, err1)
+
+	p1, err := d1.writeVecTmp([]byte("ttl-payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(p1); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("TTL sweep did not remove %s", p1)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel1()
+	if err := <-err1; err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 2: Shutdown wipes remaining tensor files even with a long TTL.
+	rootShut := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(rootShut, "a.go"), []byte("package p\nfunc Alpha() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := New(rootShut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2.vecTmpTTL = 5 * time.Minute
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	err2 := make(chan error, 1)
+	go func() { err2 <- d2.Serve(ctx2) }()
+	waitDaemonSocket(t, rootShut, err2)
+
+	p2, err := d2.writeVecTmp([]byte("shutdown-payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p2); err != nil {
+		t.Fatalf("expected tmp tensor before shutdown: %v", err)
+	}
+	cancel2()
+	if err := <-err2; err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(rootShut, ".phonon", "tmp"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "vec-") {
+			t.Fatalf("shutdown left %s behind", e.Name())
+		}
+	}
+}
+
+func TestExportTokensVecMaxBudgetFrameTrim(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		return
+	}
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "gemma2")
+	if err := embed.SaveConfig(embed.Config{Model: "gemma2", Dims: 8, Accelerator: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+
+	root := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc Alpha() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.openBackend = embed.NewFakeBackend
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ctx) }()
+	waitDaemonSocket(t, root, errc)
+	waitEmbedReady(t, root)
+
+	var fid uint32
+	for _, rec := range srv.store.View().Files {
+		if rec.Path == "a.go" {
+			fid = rec.ID
+		}
+	}
+	if fid == 0 {
+		t.Fatal("missing a.go")
+	}
+
+	const maxN = 32768
+	const dims = 8
+	unit := make([]float32, dims)
+	unit[0] = 1
+	entries := make([]vectors.Entry, maxN)
+	for i := range entries {
+		var buf [4]byte
+		buf[0], buf[1], buf[2] = byte(i), byte(i>>8), byte(i>>16)
+		entries[i] = vectors.Entry{
+			Record: vectors.Record{
+				Hash:      sha256.Sum256(buf[:]),
+				FileID:    fid,
+				SymbolID:  0,
+				StartLine: 1,
+				EndLine:   2,
+			},
+			Vec: unit,
+		}
+	}
+	bigSet := vectors.New("gemma2", dims).Swap(vectors.Update{Files: map[uint32][]vectors.Entry{fid: entries}})
+	srv.embedRun.Lock()
+	srv.mu.Lock()
+	srv.vecs = bigSet
+	srv.vecModel = "gemma2"
+	srv.vecDims = dims
+	srv.mu.Unlock()
+	srv.embedRun.Unlock()
+
+	for _, tc := range []struct {
+		dtype     string
+		elemBytes int64
+	}{
+		{"fp16", 2},
+		{"int8", 1},
+	} {
+		resp, err := query.Call(root, query.Request{Op: "tokens", Query: "Alpha", Format: "vec", DType: tc.dtype, Budget: maxN})
+		if err != nil {
+			t.Fatalf("%s Call: %v", tc.dtype, err)
+		}
+		if !resp.OK || !resp.Partial || resp.Tokens == nil {
+			t.Fatalf("%s unexpected resp: %+v", tc.dtype, resp)
+		}
+		tok := resp.Tokens
+		if tok.Tensor != nil || tok.TensorPath == "" {
+			t.Fatalf("%s expected spilled tensorPath, got tensor=%d path=%q", tc.dtype, len(tok.Tensor), tok.TensorPath)
+		}
+		n := int(tok.Shape[0])
+		if n <= 0 || n >= maxN || len(tok.Spans) != n || tok.TokensUsed != n {
+			t.Fatalf("%s trimmed n=%d spans=%d used=%d", tc.dtype, n, len(tok.Spans), tok.TokensUsed)
+		}
+		if tc.dtype == "int8" && len(tok.Scales) != n {
+			t.Fatalf("int8 scales=%d want %d", len(tok.Scales), n)
+		}
+		st, err := os.Stat(tok.TensorPath)
+		if err != nil || st.Size() != int64(n)*dims*tc.elemBytes {
+			t.Fatalf("%s file stat=%v err=%v want=%d", tc.dtype, st, err, int64(n)*dims*tc.elemBytes)
+		}
+		body, err := json.Marshal(resp)
+		if err != nil || len(body) > query.MaxFrame {
+			t.Fatalf("%s marshaled len=%d > MaxFrame=%d err=%v", tc.dtype, len(body), query.MaxFrame, err)
+		}
+	}
+
+	cancel()
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExportTokensVecUsesResidentSetWhenEmbedUnavailable(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		return
+	}
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "gemma2")
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc Alpha() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	d.openBackend = embed.NewFakeBackend
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer d.closeBackend()
+
+	d.mu.Lock()
+	d.embedUnavailable = true
+	d.mu.Unlock()
+
+	resp := d.Handle(t.Context(), query.Request{Op: "tokens", Query: "Alpha", Format: "vec"})
+	if !resp.OK || !resp.Partial || resp.Tokens == nil {
+		t.Fatalf("expected partial ok with resident vectors, got %+v", resp)
+	}
+	if resp.Tokens.Shape[0] == 0 || len(resp.Tokens.Tensor) == 0 {
+		t.Fatalf("expected non-empty resident vectors, got %+v", resp.Tokens)
+	}
+}
+
+func TestWriteVecTmpRejectsMidFlightStateDirSymlinkSwap(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	outsideKeep := filepath.Join(outside, "vec-keep.bin")
+	if err := os.WriteFile(outsideKeep, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := mustDaemon(t, root)
+	if _, err := ensureStateDir(root); err != nil {
+		t.Fatal(err)
+	}
+
+	// Swap .phonon for a symlink to outside between opening .phonon and opening tmp.
+	d.afterStateDirOpen = func() {
+		stateDir := filepath.Join(root, ".phonon")
+		_ = os.Rename(stateDir, filepath.Join(root, ".phonon.orig"))
+		_ = os.Symlink(outside, stateDir)
+	}
+	path, err := d.writeVecTmp([]byte("payload"))
+	if err != nil {
+		t.Fatalf("writeVecTmp with pinned state fd err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "tmp")); !os.IsNotExist(err) {
+		t.Fatalf("writeVecTmp created tmp in outside dir: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".phonon.orig", "tmp", filepath.Base(path))); err != nil {
+		t.Fatalf("expected tensor in original state dir, err=%v", err)
+	}
+	d.afterStateDirOpen = nil
+
+	// Subsequent writeVecTmp and cleanupTmp from root fd reject the symlinked .phonon and leave outside untouched.
+	if _, err := d.writeVecTmp([]byte("reject")); err == nil {
+		t.Fatal("writeVecTmp followed symlinked .phonon")
+	}
+	d.cleanupTmp(true)
+	if got, err := os.ReadFile(outsideKeep); err != nil || string(got) != "keep" {
+		t.Fatalf("cleanupTmp modified outside file: got=%q err=%v", got, err)
+	}
+}
+
+func TestNeedsTensorSpillExactFrameBoundary(t *testing.T) {
+	d := mustDaemon(t, t.TempDir())
+	// Base64 size is within 64 KiB of MaxFrame (4,173,336 bytes), but total marshaled JSON <= MaxFrame.
+	raw := make([]byte, 3_130_000)
+	resp := query.Response{
+		OK: true,
+		Tokens: &query.TokensResult{
+			Format: "vec",
+			DType:  "fp16",
+			Shape:  []uint32{1, 1},
+			Tensor: raw,
+			Spans:  []query.TokenSpan{},
+		},
+	}
+	body, err := json.Marshal(resp)
+	if err != nil || len(body) > query.MaxFrame {
+		t.Fatalf("fixture should fit MaxFrame: len=%d err=%v", len(body), err)
+	}
+	if d.needsTensorSpill(resp) {
+		t.Fatalf("needsTensorSpill returned true for %d-byte JSON <= MaxFrame (%d)", len(body), query.MaxFrame)
+	}
+}
+
+func TestShutdownWaitsForInFlightWriteVecTmpBeforeCleanup(t *testing.T) {
+	if !embed.EmbeddingsEnabled() {
+		return
+	}
+	dirs := t.TempDir()
+	t.Setenv("PHONON_CONFIG_DIR", filepath.Join(dirs, "config"))
+	t.Setenv("PHONON_CACHE_DIR", filepath.Join(dirs, "cache"))
+	t.Setenv("PHONON_MODEL", "gemma2")
+
+	root := shortRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc Alpha() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.openBackend = embed.NewFakeBackend
+	srv.vecInlineMax = 1
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var hookOnce sync.Once
+	srv.beforeTmpRename = func() {
+		hookOnce.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ctx) }()
+	waitDaemonSocket(t, root, errc)
+	waitEmbedReady(t, root)
+
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		_, _ = query.Call(root, query.Request{Op: "tokens", Query: "Alpha", Format: "vec"})
+	}()
+
+	<-entered
+	cancel()
+	// Give Serve goroutine a moment to hit bg.Wait() before letting rename complete.
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+
+	<-callDone
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, ".phonon", "tmp"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "vec-") {
+			t.Fatalf("shutdown left %s behind after in-flight writeVecTmp", e.Name())
+		}
+	}
+}
+
+func waitDaemonSocket(t *testing.T, root string, errc <-chan error) {
+	t.Helper()
+	sock := filepath.Join(root, ".phonon", "daemon.sock")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(sock); err == nil {
+			return
+		}
+		select {
+		case err := <-errc:
+			t.Fatalf("daemon exited early: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("socket did not appear")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func waitEmbedReady(t *testing.T, root string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		resp, err := query.Call(root, query.Request{Op: "status"})
+		if err == nil && resp.OK && resp.Status.Phase == "ready" && resp.Status.ChunksEmbedded > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon embed did not finish: resp=%+v err=%v", resp, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

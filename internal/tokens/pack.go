@@ -137,27 +137,7 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 		fileIDs = append(fileIDs, f.ID)
 	}
 
-	lex, _ := LexicalHits(ctx, opts.Root, view, queryStr, LexOpts{MaxFiles: 50, MaxPerFile: 10})
-	vecHits := make([]RankInput, 0, len(vectors))
-	appliedID := map[uint64]bool{}
-	for _, hit := range vectors {
-		id := hit.SymbolID
-		if id == 0 {
-			id = symbols.ID(hit.FileID, 0)
-		}
-		if id != 0 {
-			appliedID[id] = true
-		}
-		vecHits = append(vecHits, RankInput{SymbolID: hit.SymbolID, FileID: hit.FileID})
-	}
-	ranked, fileRank := rankWithFiles(view, vecHits, lex.Hits, queryStr)
-	partial = true
-	for _, row := range ranked {
-		if appliedID[row.SymbolID] {
-			partial = false
-			break
-		}
-	}
+	ranked, fileRank, partial := rankCandidates(ctx, opts.Root, view, vectors, queryStr)
 
 	byID := make(map[uint64]store.Symbol, len(view.Symbols))
 	byFile := make(map[uint32][]store.Symbol, len(view.Files))
@@ -287,59 +267,7 @@ func (p *Packer) Pack(ctx context.Context, view *store.Snapshot, vectors []Vecto
 		tier1Files[cand.sym.FileID] = true
 	}
 
-	neighborIDs := map[uint64]bool{}
-	neighborFiles := map[uint32]bool{}
-	for _, edge := range view.Edges {
-		if edge.To == 0 {
-			continue
-		}
-		switch edge.Kind {
-		case "calls":
-			if inTier1[edge.From] && !inTier1[edge.To] {
-				neighborIDs[edge.To] = true
-			}
-			if inTier1[edge.To] && !inTier1[edge.From] {
-				neighborIDs[edge.From] = true
-			}
-		case "imports":
-			fromFile := uint32(edge.From >> 32)
-			toFile := uint32(edge.To >> 32)
-			if tier1Files[fromFile] && toFile != 0 && !tier1Files[toFile] {
-				neighborFiles[toFile] = true
-			}
-			if tier1Files[toFile] && fromFile != 0 && !tier1Files[fromFile] {
-				neighborFiles[fromFile] = true
-			}
-		}
-	}
-	for fid := range neighborFiles {
-		for _, sym := range byFile[fid] {
-			if !inTier1[sym.ID] {
-				neighborIDs[sym.ID] = true
-			}
-		}
-	}
-
-	var neighborSyms []store.Symbol
-	for id := range neighborIDs {
-		if sym, ok := byID[id]; ok && sym.Kind != "file" && sym.Sig != "" && !inTier1[sym.ID] {
-			neighborSyms = append(neighborSyms, sym)
-		}
-	}
-	sort.Slice(neighborSyms, func(i, j int) bool {
-		ri, rj := fileRank[neighborSyms[i].FileID], fileRank[neighborSyms[j].FileID]
-		if ri != rj {
-			return ri > rj
-		}
-		pi, pj := pathOf[neighborSyms[i].FileID], pathOf[neighborSyms[j].FileID]
-		if pi != pj {
-			return pi < pj
-		}
-		if neighborSyms[i].StartLine != neighborSyms[j].StartLine {
-			return neighborSyms[i].StartLine < neighborSyms[j].StartLine
-		}
-		return neighborSyms[i].ID < neighborSyms[j].ID
-	})
+	neighborSyms := neighborSymbols(view, byID, byFile, pathOf, fileRank, inTier1, tier1Files, true)
 
 	t2Cap := budget * neighborPct / 100
 	t2Used := 0
@@ -496,6 +424,92 @@ func formatFocalChunk(path string, startLine, endLine int, code string) string {
 
 func formatNeighborChunk(path string, startLine int, sig string) string {
 	return fmt.Sprintf("// %s:%d\n%s\n", path, startLine, sig)
+}
+
+func rankCandidates(ctx context.Context, root string, view *store.Snapshot, vecHits []VectorHit, queryStr string) ([]RankedSymbol, map[uint32]float64, bool) {
+	lex, _ := LexicalHits(ctx, root, view, queryStr, LexOpts{MaxFiles: 50, MaxPerFile: 10})
+	vecInputs := make([]RankInput, 0, len(vecHits))
+	appliedID := map[uint64]bool{}
+	for _, hit := range vecHits {
+		id := hit.SymbolID
+		if id == 0 {
+			id = symbols.ID(hit.FileID, 0)
+		}
+		if id != 0 {
+			appliedID[id] = true
+		}
+		vecInputs = append(vecInputs, RankInput{SymbolID: hit.SymbolID, FileID: hit.FileID})
+	}
+	ranked, fileRank := rankWithFiles(view, vecInputs, lex.Hits, queryStr)
+	partial := true
+	for _, row := range ranked {
+		if appliedID[row.SymbolID] {
+			partial = false
+			break
+		}
+	}
+	return ranked, fileRank, partial
+}
+
+func neighborSymbols(view *store.Snapshot, byID map[uint64]store.Symbol, byFile map[uint32][]store.Symbol, pathOf map[uint32]string, fileRank map[uint32]float64, inTier1 map[uint64]bool, tier1Files map[uint32]bool, requireSig bool) []store.Symbol {
+	neighborIDs := map[uint64]bool{}
+	neighborFiles := map[uint32]bool{}
+	for _, edge := range view.Edges {
+		if edge.To == 0 {
+			continue
+		}
+		switch edge.Kind {
+		case "calls":
+			if inTier1[edge.From] && !inTier1[edge.To] {
+				neighborIDs[edge.To] = true
+			}
+			if inTier1[edge.To] && !inTier1[edge.From] {
+				neighborIDs[edge.From] = true
+			}
+		case "imports":
+			fromFile := uint32(edge.From >> 32)
+			toFile := uint32(edge.To >> 32)
+			if tier1Files[fromFile] && toFile != 0 && !tier1Files[toFile] {
+				neighborFiles[toFile] = true
+			}
+			if tier1Files[toFile] && fromFile != 0 && !tier1Files[fromFile] {
+				neighborFiles[fromFile] = true
+			}
+		}
+	}
+	for fid := range neighborFiles {
+		for _, sym := range byFile[fid] {
+			if !inTier1[sym.ID] {
+				neighborIDs[sym.ID] = true
+			}
+		}
+	}
+	var out []store.Symbol
+	for id := range neighborIDs {
+		sym, ok := byID[id]
+		if !ok || sym.Kind == "file" || inTier1[sym.ID] {
+			continue
+		}
+		if requireSig && sym.Sig == "" {
+			continue
+		}
+		out = append(out, sym)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := fileRank[out[i].FileID], fileRank[out[j].FileID]
+		if ri != rj {
+			return ri > rj
+		}
+		pi, pj := pathOf[out[i].FileID], pathOf[out[j].FileID]
+		if pi != pj {
+			return pi < pj
+		}
+		if out[i].StartLine != out[j].StartLine {
+			return out[i].StartLine < out[j].StartLine
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 func formatPeripheralChunk(path string, symbols []string) string {

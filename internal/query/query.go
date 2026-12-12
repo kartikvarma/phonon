@@ -2,6 +2,7 @@
 package query
 
 import (
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,7 +21,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const maxFrame = 4 << 20
+// MaxFrame is the maximum serialized socket frame payload in bytes (4 MiB).
+const MaxFrame = 4 << 20
 
 // Request is one daemon operation. Unused fields are ignored by the handler.
 type Request struct {
@@ -156,10 +159,16 @@ type TokenSpan struct {
 type TokensResult struct {
 	Format     string      `json:"format"`
 	Tokenizer  string      `json:"tokenizer"`
+	Model      string      `json:"model,omitempty"`
 	Budget     int         `json:"budget"`
 	TokensUsed int         `json:"tokensUsed"`
 	IDs        []uint32    `json:"ids"`
 	Spans      []TokenSpan `json:"spans"`
+	DType      string      `json:"dtype,omitempty"`
+	Shape      []uint32    `json:"shape,omitempty"`
+	Tensor     []byte      `json:"tensor,omitempty"`
+	Scales     []float32   `json:"scales,omitempty"`
+	TensorPath string      `json:"tensorPath,omitempty"`
 }
 
 // Response is the socket success or failure object.
@@ -186,8 +195,8 @@ func WriteFrame(w io.Writer, v any) error {
 	if err != nil {
 		return err
 	}
-	if len(body) > maxFrame {
-		return fmt.Errorf("frame exceeds %d bytes", maxFrame)
+	if len(body) > MaxFrame {
+		return fmt.Errorf("frame exceeds %d bytes", MaxFrame)
 	}
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(body)))
@@ -205,8 +214,8 @@ func ReadFrame(r io.Reader, v any) error {
 		return err
 	}
 	n := binary.BigEndian.Uint32(hdr[:])
-	if n > maxFrame {
-		return fmt.Errorf("frame exceeds %d bytes", maxFrame)
+	if n > MaxFrame {
+		return fmt.Errorf("frame exceeds %d bytes", MaxFrame)
 	}
 	body := make([]byte, n)
 	if _, err := io.ReadFull(r, body); err != nil {
@@ -680,11 +689,14 @@ func needsTOONQuote(cell string) bool {
 	return false
 }
 
-// FormatTokens renders exported token IDs and spans in TOON.
+// FormatTokens renders exported token IDs or latent tensors and spans in TOON.
 func FormatTokens(resp Response) string {
 	tok := resp.Tokens
 	if tok == nil {
 		tok = &TokensResult{}
+	}
+	if tok.Format == "vec" {
+		return formatTokensVec(resp, tok)
 	}
 	var b strings.Builder
 	b.WriteString(header(resp))
@@ -715,6 +727,59 @@ func FormatTokens(resp Response) string {
 		fmt.Fprintf(&b, "%d", id)
 	}
 	b.WriteByte('\n')
+	return b.String()
+}
+
+func formatTokensVec(resp Response, tok *TokensResult) string {
+	var b strings.Builder
+	b.WriteString(header(resp))
+	b.WriteString("format: vec\n")
+	if tok.Model != "" {
+		fmt.Fprintf(&b, "model: %s\n", tok.Model)
+	}
+	fmt.Fprintf(&b, "dtype: %s\n", tok.DType)
+	if len(tok.Shape) > 0 {
+		fmt.Fprintf(&b, "shape[%d]: ", len(tok.Shape))
+		for i, dim := range tok.Shape {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, "%d", dim)
+		}
+		b.WriteByte('\n')
+	}
+	fmt.Fprintf(&b, "tokens: %d/%d\n", tok.TokensUsed, tok.Budget)
+
+	spanRows := make([][]string, len(tok.Spans))
+	for i, sp := range tok.Spans {
+		spanRows[i] = []string{
+			fmt.Sprintf("%d", sp.Tier),
+			fmt.Sprintf("%d", sp.SymbolID),
+			sp.Path,
+			fmt.Sprintf("%d", sp.StartLine),
+			fmt.Sprintf("%d", sp.EndLine),
+			sp.ChunkHash,
+		}
+	}
+	b.WriteString(toonTable("spans", []string{"tier", "symbolId", "path", "startLine", "endLine", "chunkHash"}, spanRows))
+	if len(tok.Scales) > 0 {
+		fmt.Fprintf(&b, "scales[%d]: ", len(tok.Scales))
+		for i, s := range tok.Scales {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.FormatFloat(float64(s), 'g', -1, 32))
+		}
+		b.WriteByte('\n')
+	}
+	if tok.TensorPath != "" {
+		fmt.Fprintf(&b, "tensorPath: %s\n", EscapeTOON(tok.TensorPath))
+		return b.String()
+	}
+	fmt.Fprintf(&b, "tensorBytes: %d\n", len(tok.Tensor))
+	if len(tok.Tensor) > 0 {
+		fmt.Fprintf(&b, "tensor: %s\n", base64.StdEncoding.EncodeToString(tok.Tensor))
+	}
 	return b.String()
 }
 

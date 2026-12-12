@@ -79,6 +79,69 @@ func New(modelID string, dims int) *Set {
 // Len is the number of chunks.
 func (s *Set) Len() int { return len(s.rows) }
 
+// Dims returns the vector width, or 0 when s is nil.
+func (s *Set) Dims() int {
+	if s == nil {
+		return 0
+	}
+	return s.dims
+}
+
+// Records returns a copy of all chunk records in the set.
+func (s *Set) Records() []Record {
+	if s == nil || len(s.rows) == 0 {
+		return nil
+	}
+	out := make([]Record, len(s.rows))
+	for i, r := range s.rows {
+		out[i] = r.rec
+	}
+	return out
+}
+
+// Gather packs the raw quantized vectors for hashes in order as contiguous [N, D] bytes.
+// Supported dtypes are "fp16" (little-endian uint16) and "int8" (with per-row float32 scales).
+func (s *Set) Gather(hashes [][32]byte, dtype string) (tensor []byte, scales []float32, err error) {
+	switch dtype {
+	case "fp16":
+	case "int8":
+	default:
+		return nil, nil, fmt.Errorf("unsupported dtype: %s", dtype)
+	}
+	if len(hashes) == 0 {
+		return nil, nil, nil
+	}
+	if s == nil || s.dims <= 0 {
+		return nil, nil, fmt.Errorf("empty vector set")
+	}
+	defer runtime.KeepAlive(s)
+	stride := s.dims
+	if dtype == "fp16" {
+		stride = 2 * s.dims
+	}
+	if uint64(len(hashes)) > uint64(math.MaxInt)/uint64(stride) {
+		return nil, nil, fmt.Errorf("tensor size overflow")
+	}
+	tensor = make([]byte, len(hashes)*stride)
+	if dtype == "int8" {
+		scales = make([]float32, len(hashes))
+	}
+	for i, h := range hashes {
+		idx, ok := s.byHash[h]
+		if !ok {
+			return nil, nil, fmt.Errorf("missing chunk %x", h[:8])
+		}
+		r := s.rows[idx]
+		if dtype == "fp16" {
+			copy(tensor[i*stride:(i+1)*stride], r.half)
+		} else {
+			copy(tensor[i*stride:(i+1)*stride], r.q)
+			scales[i] = r.scale
+		}
+	}
+	return tensor, scales, nil
+}
+
 // Files is the number of distinct files with at least one chunk.
 func (s *Set) Files() int {
 	seen := map[uint32]bool{}
