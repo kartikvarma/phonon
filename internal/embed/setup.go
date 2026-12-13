@@ -658,7 +658,7 @@ func accelFromDevices(goos, goarch string, exists func(string) bool) (bool, stri
 			return true, "CUDA"
 		}
 		if exists("kfd") {
-			return true, "ROCm"
+			return true, "MIGraphX"
 		}
 		if exists("accel/accel0") || exists("dri/renderD128") {
 			return true, "OpenVINO"

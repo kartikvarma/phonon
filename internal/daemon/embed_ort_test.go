@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"phonon/internal/embed"
@@ -16,7 +18,20 @@ import (
 	"phonon/internal/vectors"
 )
 
-func TestDaemonEmbedRealORT(t *testing.T) {
+func expectedPrimaryProvider() string {
+	switch runtime.GOOS {
+	case "darwin":
+		if runtime.GOARCH == "arm64" {
+			return "CoreML"
+		}
+	case "linux":
+		return "CUDA"
+	}
+	return "CPU"
+}
+
+func setupFakeORTDaemon(t *testing.T, modelBody string) (string, *Daemon) {
+	t.Helper()
 	cc, err := exec.LookPath("cc")
 	if err != nil {
 		cc, err = exec.LookPath("clang")
@@ -49,7 +64,7 @@ func TestDaemonEmbedRealORT(t *testing.T) {
 	if err := os.MkdirAll(modelDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(modelDir, "model_quantized.onnx"), []byte("mode=3d\ndims=768\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(modelDir, "model_quantized.onnx"), []byte(modelBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	tokJSON := `{
@@ -89,6 +104,12 @@ func TestDaemonEmbedRealORT(t *testing.T) {
 
 	// Uses real Daemon.openBackend (embed.OpenBackend) rather than FakeBackend.
 	d := mustDaemon(t, root)
+	t.Cleanup(d.closeBackend)
+	return root, d
+}
+
+func TestDaemonEmbedRealORT(t *testing.T) {
+	root, d := setupFakeORTDaemon(t, "mode=3d\ndims=768\n")
 	if err := d.Build(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -97,8 +118,9 @@ func TestDaemonEmbedRealORT(t *testing.T) {
 	if !st.OK || st.Status.Phase != "ready" || st.Status.Message != "Index ready." {
 		t.Fatalf("status = %+v", st.Status)
 	}
-	if st.Status.Model != "gemma2" || st.Status.FilesEmbedded != 1 || st.Status.ChunksEmbedded < 1 {
-		t.Fatalf("embed status = %+v", st.Status)
+	wantProvider := expectedPrimaryProvider()
+	if st.Status.Model != "gemma2" || st.Status.Provider != wantProvider || st.Status.FilesEmbedded != 1 || st.Status.ChunksEmbedded < 1 {
+		t.Fatalf("embed status = %+v (want provider %s)", st.Status, wantProvider)
 	}
 
 	vecPath := filepath.Join(root, ".phonon", "snapshot", "vectors.bin")
@@ -137,5 +159,25 @@ func TestDaemonEmbedRealORT(t *testing.T) {
 	}
 	if math.Abs(math.Sqrt(sumSq)-1) > 0.02 {
 		t.Fatalf("loaded fp16 vector norm = %v", math.Sqrt(sumSq))
+	}
+}
+
+func TestDaemonEmbedRealORTFallbackProvider(t *testing.T) {
+	root, d := setupFakeORTDaemon(t, "mode=3d\ndims=768\nfail_ep=CoreML,CUDA,MIGraphX,OpenVINO\n")
+	if err := d.Build(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	st := d.Handle(t.Context(), query.Request{Op: "status"})
+	if !st.OK || st.Status.Provider != "CPU" || st.Status.ChunksEmbedded < 1 {
+		t.Fatalf("fallback status = %+v", st.Status)
+	}
+	if expectedPrimaryProvider() != "CPU" {
+		logBytes, err := os.ReadFile(filepath.Join(root, ".phonon", "daemon.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(logBytes), "failed, using CPU") {
+			t.Fatalf("daemon.log missing fallback line:\n%s", logBytes)
+		}
 	}
 }

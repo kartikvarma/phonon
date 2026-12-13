@@ -129,7 +129,7 @@ func runtimeArtifacts(goos, goarch, accel string) ([]Artifact, bool) {
 					SHA256:        "78760bb32dcebf7997c6b2300b1d3cbcf3aee8e297998bc4f76c7e1b84c116f1",
 				},
 			}, true
-		case "ROCm", "MIGraphX":
+		case "MIGraphX":
 			return []Artifact{
 				{
 					Name:          "libonnxruntime.so",

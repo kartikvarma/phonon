@@ -512,7 +512,7 @@ func TestArtifactsPinnedAndArchive(t *testing.T) {
 		{"linux", "amd64", "", "qwen3", []string{"libonnxruntime.so"}},
 		{"linux", "amd64", "OpenVINO", "qwen3", []string{"libonnxruntime.so"}},
 		{"linux", "amd64", "CUDA", "qwen3", []string{"libonnxruntime.so", "libonnxruntime_providers_shared.so", "libonnxruntime_providers_cuda.so"}},
-		{"linux", "amd64", "ROCm", "qwen3", []string{"libonnxruntime.so", "libonnxruntime_providers_shared.so", "libonnxruntime_providers_migraphx.so"}},
+		{"linux", "amd64", "MIGraphX", "qwen3", []string{"libonnxruntime.so", "libonnxruntime_providers_shared.so", "libonnxruntime_providers_migraphx.so"}},
 		{"linux", "amd64", "MIGraphX", "gemma2", []string{"libonnxruntime.so", "libonnxruntime_providers_shared.so", "libonnxruntime_providers_migraphx.so"}},
 		{"linux", "arm64", "", "qwen3", []string{"libonnxruntime.so"}},
 		{"linux", "arm64", "CUDA", "qwen3", []string{"libonnxruntime.so"}},
@@ -846,7 +846,7 @@ func TestAccelFromDevices(t *testing.T) {
 	}{
 		{"linux", "amd64", "nvidiactl", "CUDA", true},
 		{"linux", "amd64", "nvidia1", "CUDA", true},
-		{"linux", "amd64", "kfd", "ROCm", true},
+		{"linux", "amd64", "kfd", "MIGraphX", true},
 		{"linux", "amd64", "accel/accel0", "OpenVINO", true},
 		{"linux", "amd64", "dri/renderD128", "OpenVINO", true},
 		{"linux", "amd64", "", "", false},

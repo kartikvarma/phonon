@@ -110,7 +110,7 @@ jobs:
       - name: Build and run Linux CUDA regression
         run: |
           go build -tags notreesitter -o /tmp/phonon-cuda ./cmd/phonon
-          bash scripts/regress.sh --bin /tmp/phonon-cuda --model "${{ inputs.model || 'gemma2' }}" --report regress-linux-cuda.json
+          bash scripts/regress.sh --bin /tmp/phonon-cuda --model "${{ inputs.model || 'gemma2' }}" --require-provider CUDA --report regress-linux-cuda.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -129,7 +129,7 @@ jobs:
       - name: Build and run Linux ROCm regression
         run: |
           go build -tags notreesitter -o /tmp/phonon-rocm ./cmd/phonon
-          bash scripts/regress.sh --bin /tmp/phonon-rocm --model "${{ inputs.model || 'gemma2' }}" --report regress-linux-rocm.json
+          bash scripts/regress.sh --bin /tmp/phonon-rocm --model "${{ inputs.model || 'gemma2' }}" --require-provider MIGraphX --report regress-linux-rocm.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

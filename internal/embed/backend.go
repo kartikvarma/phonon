@@ -69,7 +69,7 @@ func providersFor(goos, goarch string) []string {
 		}
 		return []string{"CPU"}
 	case "linux":
-		return []string{"CUDA", "MIGraphX", "ROCm", "OpenVINO", "CPU"}
+		return []string{"CUDA", "MIGraphX", "OpenVINO", "CPU"}
 	default:
 		return []string{"CPU"}
 	}

@@ -147,7 +147,7 @@ func TestOpenBackendLifecycleAndFallback(t *testing.T) {
 	dir := t.TempDir()
 	compileFakeORT(t, dir)
 	leakPath := filepath.Join(t.TempDir(), "leaks.txt")
-	body := "mode=3d\ndims=768\nfail_ep=CoreML,CUDA,MIGraphX,ROCm,OpenVINO\nleak_log=" + leakPath + "\n"
+	body := "mode=3d\ndims=768\nfail_ep=CoreML,CUDA,MIGraphX,OpenVINO\nleak_log=" + leakPath + "\n"
 	writeFakeModel(t, dir, "gemma2", "model_quantized.onnx", body, miniTokenizer)
 
 	var logs []string
@@ -200,8 +200,8 @@ func TestOpenBackendSelectedProvider(t *testing.T) {
 }
 
 func TestAppendExecutionProviderLinuxGPUs(t *testing.T) {
-	if acceleratorFor("MIGraphX") != "gpu" || acceleratorFor("CUDA") != "gpu" || acceleratorFor("ROCm") != "gpu" {
-		t.Fatal("expected gpu accelerator mapping for CUDA, MIGraphX, and ROCm")
+	if acceleratorFor("MIGraphX") != "gpu" || acceleratorFor("CUDA") != "gpu" || acceleratorFor("ROCm") != "" {
+		t.Fatal("unexpected gpu accelerator mapping for CUDA, MIGraphX, or ROCm")
 	}
 
 	dir := t.TempDir()
@@ -218,6 +218,16 @@ func TestAppendExecutionProviderLinuxGPUs(t *testing.T) {
 	}
 	defer api.releaseEnv(env)
 
+	var rocmOpts uintptr
+	if err := api.statusErr("CreateSessionOptions", api.createSessionOptions(&rocmOpts)); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.appendExecutionProvider(rocmOpts, "ROCm"); err == nil || !strings.Contains(err.Error(), "unsupported execution provider") {
+		api.releaseSessionOpts(rocmOpts)
+		t.Fatalf("appendExecutionProvider(ROCm) = %v, want unsupported execution provider", err)
+	}
+	api.releaseSessionOpts(rocmOpts)
+
 	modelPath := filepath.Join(dir, "models", "gemma2", "model_quantized.onnx")
 	for _, tc := range []struct {
 		provider string
@@ -225,7 +235,6 @@ func TestAppendExecutionProviderLinuxGPUs(t *testing.T) {
 	}{
 		{"CUDA", true},
 		{"MIGraphX", false},
-		{"ROCm", false},
 	} {
 		var opts uintptr
 		if err := api.statusErr("CreateSessionOptions", api.createSessionOptions(&opts)); err != nil {

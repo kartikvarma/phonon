@@ -713,6 +713,16 @@ func (d *Daemon) closeBackend() {
 	}
 }
 
+func (d *Daemon) selectedProvider() string {
+	d.backendMu.Lock()
+	b := d.backend
+	d.backendMu.Unlock()
+	if b == nil {
+		return ""
+	}
+	return b.Info().Provider
+}
+
 func (d *Daemon) waitSearch(ctx context.Context, partial bool) error {
 	if err := d.waitReady(ctx); err != nil {
 		return err
@@ -890,6 +900,7 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 			ChunksEmbedded: chunksEmbedded,
 			EmbedMs:        embedMs,
 			Accelerator:    accel,
+			Provider:       d.selectedProvider(),
 			Model:          model,
 		},
 	}

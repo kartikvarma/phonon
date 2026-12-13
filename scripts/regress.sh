@@ -6,6 +6,7 @@ model="gemma2"
 cache_dir=""
 report=""
 allow_fallback=0
+require_provider=""
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -29,8 +30,12 @@ while [ $# -gt 0 ]; do
 		allow_fallback=1
 		shift
 		;;
+	--require-provider)
+		require_provider="$2"
+		shift 2
+		;;
 	*)
-		printf 'usage: %s [--bin PATH] [--model gemma2|qwen3|none] [--cache-dir PATH] [--report PATH] [--allow-fallback]\n' "$0" >&2
+		printf 'usage: %s [--bin PATH] [--model gemma2|qwen3|none] [--cache-dir PATH] [--report PATH] [--allow-fallback] [--require-provider NAME]\n' "$0" >&2
 		exit 2
 		;;
 	esac
@@ -240,6 +245,22 @@ elif command -v ps >/dev/null 2>&1; then
 fi
 final_status=$("$bin" status --json --root "$repo")
 
+if [ -n "$require_provider" ] && [ "$model" != "none" ]; then
+	if grep -q 'failed, using CPU' "$repo/.phonon/daemon.log" 2>/dev/null; then
+		grep 'failed, using CPU' "$repo/.phonon/daemon.log" >&2
+		exit 1
+	fi
+	python3 - "$final_status" "$require_provider" <<'PY'
+import json, sys
+st = json.loads(sys.argv[1]).get("status", {})
+got = st.get("provider", "")
+want = sys.argv[2]
+if got != want:
+    print(f"provider = {got!r}, want {want!r}", file=sys.stderr)
+    sys.exit(1)
+PY
+fi
+
 kill -TERM "$pid"
 for _ in $(seq 1 100); do
 	if ! kill -0 "$pid" 2>/dev/null; then
@@ -259,6 +280,7 @@ out = {
     "requestedModel": sys.argv[3],
     "model": st.get("model", ""),
     "accelerator": st.get("accelerator", ""),
+    "provider": st.get("provider", ""),
     "phase": st.get("phase", ""),
     "filesListed": st.get("filesListed", 0),
     "filesIndexed": st.get("filesIndexed", 0),

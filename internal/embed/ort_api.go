@@ -49,16 +49,13 @@ const (
 	slotReleaseSession                       = 95
 	slotReleaseValue                         = 96
 	slotReleaseTypeInfo                      = 98
-	slotReleaseTensorTypeAndShapeInfo        = 99
-	slotReleaseSessionOptions                = 100
-	slotSessionOptionsAppendExecutionProvROC = 153
+	slotReleaseTensorTypeAndShapeInfo            = 99
+	slotReleaseSessionOptions                    = 100
 	slotSessionOptionsAppendExecutionProvCUDA    = 204
 	slotCreateCUDAProviderOptions              = 205
 	slotReleaseCUDAProviderOptions             = 208
 	slotSessionOptionsAppendExecutionProvMIGraphX = 209
 	slotSessionOptionsAppendExecutionProv      = 216
-	slotCreateROCMProviderOptions            = 255
-	slotReleaseROCMProviderOptions           = 258
 )
 
 const (
@@ -92,9 +89,6 @@ type ortAPI struct {
 	appendCUDAV2    func(opts uintptr, cudaOpts uintptr) uintptr
 	releaseCUDAOpts func(cudaOpts uintptr)
 	appendMIGraphX  func(opts uintptr, migOpts unsafe.Pointer) uintptr
-	createROCMOpts  func(out *uintptr) uintptr
-	appendROCM      func(opts uintptr, rocmOpts uintptr) uintptr
-	releaseROCMOpts func(rocmOpts uintptr)
 
 	createSession  func(env uintptr, modelPath string, opts uintptr, out *uintptr) uintptr
 	releaseSession func(sess uintptr)
@@ -220,9 +214,6 @@ func loadORTAPI(path string) (*ortAPI, error) {
 	bindOpt(&api.appendCUDAV2, slotSessionOptionsAppendExecutionProvCUDA)
 	bindOpt(&api.releaseCUDAOpts, slotReleaseCUDAProviderOptions)
 	bindOpt(&api.appendMIGraphX, slotSessionOptionsAppendExecutionProvMIGraphX)
-	bindOpt(&api.createROCMOpts, slotCreateROCMProviderOptions)
-	bindOpt(&api.appendROCM, slotSessionOptionsAppendExecutionProvROC)
-	bindOpt(&api.releaseROCMOpts, slotReleaseROCMProviderOptions)
 
 	closeOnErr = false
 	return api, nil
@@ -278,16 +269,6 @@ func (a *ortAPI) appendExecutionProvider(opts uintptr, provider string) error {
 		}
 		migOpts := ortMIGraphXProviderOptions{memLimit: ^uintptr(0)}
 		return a.statusErr("append MIGraphX", a.appendMIGraphX(opts, unsafe.Pointer(&migOpts)))
-	case "ROCm":
-		if a.createROCMOpts == nil || a.appendROCM == nil || a.releaseROCMOpts == nil {
-			return fmt.Errorf("ort ROCm: provider options unavailable")
-		}
-		var rocmOpts uintptr
-		if err := a.statusErr("CreateROCMProviderOptions", a.createROCMOpts(&rocmOpts)); err != nil {
-			return err
-		}
-		defer a.releaseROCMOpts(rocmOpts)
-		return a.statusErr("append ROCm", a.appendROCM(opts, rocmOpts))
 	default:
 		return fmt.Errorf("unsupported execution provider %q", provider)
 	}
