@@ -1,0 +1,236 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and publish notes for (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            goos: linux
+            goarch: amd64
+          - os: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+          - os: macos-latest
+            goos: darwin
+            goarch: arm64
+          - os: macos-15-intel
+            goos: darwin
+            goarch: amd64
+    env:
+      CGO_ENABLED: "1"
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          check-latest: true
+      - name: Build and package release archive
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TAG" in
+            *[!A-Za-z0-9._+-]*|"")
+              printf 'invalid release tag: %s\n' "$RELEASE_TAG" >&2
+              exit 1
+              ;;
+          esac
+          rm -rf stage dist
+          mkdir -p stage/skills/phonon dist
+          go build -trimpath -o stage/phonon ./cmd/phonon
+          if [ "$GOOS" = "linux" ]; then
+            python3 - <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["objdump", "-T", "stage/phonon"], text=True)
+          vers = [tuple(map(int, m.split("."))) for m in re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", out)]
+          if vers:
+              mx = max(vers)
+              print(f"max GLIBC requirement: {'.'.join(map(str, mx))}")
+              if mx > (2, 39):
+                  print(f"error: GLIBC_{'.'.join(map(str, mx))} exceeds Ubuntu 24.04 (2.39)", file=sys.stderr)
+                  sys.exit(1)
+          PY
+          fi
+          cp install-agents.sh stage/install-agents.sh
+          cp skills/phonon/SKILL.md stage/skills/phonon/SKILL.md
+          chmod 755 stage/phonon stage/install-agents.sh
+          archive="dist/phonon_${RELEASE_TAG}_${GOOS}_${GOARCH}.tar.gz"
+          tar -C stage -czf "$archive" phonon install-agents.sh skills
+          tar_list=$(tar -tzf "$archive")
+          for req in phonon install-agents.sh skills/phonon/SKILL.md; do
+            printf '%s\n' "$tar_list" | grep -qx "$req" || {
+              printf 'missing %s in %s\n' "$req" "$archive" >&2
+              exit 1
+            }
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Verify archives, generate checksums, and upload release assets
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TAG" in
+            *[!A-Za-z0-9._+-]*|"")
+              printf 'invalid release tag: %s\n' "$RELEASE_TAG" >&2
+              exit 1
+              ;;
+          esac
+          shopt -s nullglob
+          archives=(dist/phonon_*.tar.gz)
+          if [ "${#archives[@]}" -ne 4 ]; then
+            printf 'expected 4 release archives, found %d\n' "${#archives[@]}" >&2
+            exit 1
+          fi
+          for a in "${archives[@]}"; do
+            tar_list=$(tar -tzf "$a")
+            for req in phonon install-agents.sh skills/phonon/SKILL.md; do
+              printf '%s\n' "$tar_list" | grep -qx "$req" || {
+                printf 'missing %s in %s\n' "$req" "$a" >&2
+                exit 1
+              }
+            done
+          done
+          (cd dist && sha256sum phonon_*.tar.gz > checksums.txt)
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --notes ""
+          fi
+          gh release upload "$RELEASE_TAG" dist/phonon_*.tar.gz dist/checksums.txt --clobber
+      - name: Scan commits and publish release notes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >/tmp/release-notes.md
+          import os, re, subprocess
+
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          prev = subprocess.run(
+              ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+              capture_output=True, text=True,
+          )
+          prev_tag = prev.stdout.strip() if prev.returncode == 0 else ""
+          rev_range = f"{prev_tag}..{tag}" if prev_tag else tag
+
+          log_out = subprocess.check_output(
+              ["git", "log", "--no-merges", "--format=%h%x09%s", rev_range],
+              text=True,
+          )
+
+          sections = [
+              ("Embeddings & Runtime", []),
+              ("Features", []),
+              ("Fixes", []),
+              ("CI, Security & Release", []),
+              ("Documentation", []),
+              ("Other Changes", []),
+          ]
+
+          def classify(subject):
+              low = subject.lower()
+              if low.startswith(("embed:", "ort-session:", "vector-store:", "hybrid-pack:", "latent-export:", "tokens-bpe:", "add embed-runtime:")) or any(
+                  k in low for k in ("onnx", "migraphx", "cuda", "rocm", "coreml", "openvino", "vector", "tokenizer", "slice 9", "slice 11")
+              ):
+                  return 0
+              if low.startswith(("fix:", "fix ")) or "bug" in low:
+                  return 2
+              if low.startswith(("ci:", "test:", "build:")) or any(
+                  k in low for k in ("workflow", "github actions", "govulncheck", "regression", "dependabot", "release")
+              ):
+                  return 3
+              if low.startswith(("docs:", "doc:")) or "readme" in low or "development.md" in low:
+                  return 4
+              if low.startswith(("feat:", "add ", "slice ", "phase ", "implement ")):
+                  return 1
+              return 5
+
+          seen = False
+          for line in log_out.splitlines():
+              if not line.strip():
+                  continue
+              seen = True
+              sha, subject = line.split("\t", 1)
+              idx = classify(subject)
+              sections[idx][1].append(f"- {subject} ({sha})")
+
+          start_marker = "<!-- phonon-release-notes:start -->"
+          end_marker = "<!-- phonon-release-notes:end -->"
+          lines = [start_marker, "## What's Changed", ""]
+          if not seen:
+              lines.append(f"No commits found in `{rev_range}`.")
+          else:
+              for title, items in sections:
+                  if not items:
+                      continue
+                  lines.append(f"### {title}")
+                  lines.extend(items)
+                  lines.append("")
+          if prev_tag:
+              lines.append(f"**Full Changelog:** https://github.com/{repo}/compare/{prev_tag}...{tag}")
+          lines.append(end_marker)
+          generated = "\n".join(lines)
+
+          existing = subprocess.check_output(
+              ["gh", "release", "view", tag, "--json", "body", "--jq", ".body"],
+              text=True,
+          ).rstrip()
+
+          pattern = re.compile(re.escape(start_marker) + r".*?" + re.escape(end_marker), re.S)
+          if pattern.search(existing):
+              body = pattern.sub(generated, existing)
+          elif existing:
+              body = existing + "\n\n" + generated
+          else:
+              body = generated
+
+          print(body)
+          PY
+          gh release edit "$RELEASE_TAG" --notes-file /tmp/release-notes.md
