@@ -40,8 +40,8 @@ github.com/tree-sitter/tree-sitter-ruby v0.23.1 h1:T/NKHUA+iVbHM440hFx+lzVOzS4dV
 github.com/tree-sitter/tree-sitter-ruby v0.23.1/go.mod h1:kUS4kCCQloFcdX6sdpr8p6r2rogbM6ZjTox5ZOQy8cA=
 github.com/tree-sitter/tree-sitter-rust v0.23.2 h1:6AtoooCW5GqNrRpfnvl0iUhxTAZEovEmLKDbyHlfw90=
 github.com/tree-sitter/tree-sitter-rust v0.23.2/go.mod h1:hfeGWic9BAfgTrc7Xf6FaOAguCFJRo3RBbs7QJ6D7MI=
-github.com/xberg-io/tree-sitter-language-pack/packages/go v1.20.0 h1:S14u+Z0dXoXFoLHUyWjQRO1uviZx7YkyGKK0BtlMfHo=
-github.com/xberg-io/tree-sitter-language-pack/packages/go v1.20.0/go.mod h1:elmEHB132S8m85Rafgt1JV3Z5IM8lxYSobmRGT8TRSg=
+github.com/xberg-io/tree-sitter-language-pack/packages/go v1.29.0 h1:sfgVbK4tpKce8ReM7S/zQa8O4cnSOlzQ/ZAvsHirgCw=
+github.com/xberg-io/tree-sitter-language-pack/packages/go v1.29.0/go.mod h1:elmEHB132S8m85Rafgt1JV3Z5IM8lxYSobmRGT8TRSg=
 golang.org/x/sys v0.13.0 h1:Af8nKPmuFypiUBjVoU9V20FiaFXOcuZI21p0ycVYYGE=
 golang.org/x/sys v0.13.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
 golang.org/x/text v0.44.0 h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=
