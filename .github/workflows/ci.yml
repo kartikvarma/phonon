@@ -22,10 +22,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: '1.26'
+          check-latest: true
       - name: Vet (notreesitter)
         run: go vet -tags notreesitter ./...
       - name: Unit tests (race, notreesitter)
@@ -49,10 +50,11 @@ jobs:
     env:
       CGO_ENABLED: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: '1.26'
+          check-latest: true
       - name: Vet (cgo)
         run: go vet ./...
       - name: Unit tests (race, cgo)
@@ -69,10 +71,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: '1.26'
+          check-latest: true
       - name: Build phonon
         run: go build -tags notreesitter -o /tmp/phonon-ci-bin ./cmd/phonon
       - name: Run offline CLI and MCP smoke test

@@ -41,11 +41,12 @@ jobs:
             mem: 16g
             cpus: "4"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
-      - uses: actions/cache@v4
+          go-version: '1.26'
+          check-latest: true
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/phonon
           key: phonon-regress-linux-${{ inputs.model || 'gemma2' }}-${{ hashFiles('internal/embed/artifacts.go') }}
@@ -70,7 +71,7 @@ jobs:
             -v "/tmp/regress-out:/out" \
             phonon-regress:24.04 \
             bash /regress.sh --bin /usr/local/bin/phonon --model "${{ inputs.model || 'gemma2' }}" --cache-dir /cache --report "/out/regress-linux-${{ matrix.tier.name }}.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: regress-linux-${{ matrix.tier.name }}
@@ -80,11 +81,12 @@ jobs:
   macos-arm64:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
-      - uses: actions/cache@v4
+          go-version: '1.26'
+          check-latest: true
+      - uses: actions/cache@v6
         with:
           path: ~/Library/Caches/phonon
           key: phonon-regress-darwin-arm64-${{ inputs.model || 'gemma2' }}-${{ hashFiles('internal/embed/artifacts.go') }}
@@ -92,7 +94,7 @@ jobs:
         run: go build -tags notreesitter -o /tmp/phonon-macos ./cmd/phonon
       - name: Run macOS Apple Silicon regression
         run: bash scripts/regress.sh --bin /tmp/phonon-macos --model "${{ inputs.model || 'gemma2' }}" --report regress-macos-arm64.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: regress-macos-arm64
@@ -103,15 +105,16 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.run_self_hosted == true
     runs-on: [self-hosted, linux, cuda]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: '1.26'
+          check-latest: true
       - name: Build and run Linux CUDA regression
         run: |
           go build -tags notreesitter -o /tmp/phonon-cuda ./cmd/phonon
           bash scripts/regress.sh --bin /tmp/phonon-cuda --model "${{ inputs.model || 'gemma2' }}" --require-provider CUDA --report regress-linux-cuda.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: regress-linux-cuda
@@ -122,15 +125,16 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.run_self_hosted == true
     runs-on: [self-hosted, linux, rocm]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: '1.26'
+          check-latest: true
       - name: Build and run Linux ROCm regression
         run: |
           go build -tags notreesitter -o /tmp/phonon-rocm ./cmd/phonon
           bash scripts/regress.sh --bin /tmp/phonon-rocm --model "${{ inputs.model || 'gemma2' }}" --require-provider MIGraphX --report regress-linux-rocm.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: regress-linux-rocm
@@ -141,15 +145,16 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.run_self_hosted == true
     runs-on: [self-hosted, macos, x64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: '1.26'
+          check-latest: true
       - name: Build and run Intel macOS regression
         run: |
           go build -tags notreesitter -o /tmp/phonon-intel ./cmd/phonon
           bash scripts/regress.sh --bin /tmp/phonon-intel --model "${{ inputs.model || 'gemma2' }}" --report regress-macos-intel.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: regress-macos-intel
@@ -164,15 +169,16 @@ jobs:
         tier: [low, med, high]
     runs-on: [self-hosted, macos, arm64, "${{ matrix.tier }}"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: '1.26'
+          check-latest: true
       - name: Build and run Apple Silicon ${{ matrix.tier }} tier regression
         run: |
           go build -tags notreesitter -o /tmp/phonon-arm64-${{ matrix.tier }} ./cmd/phonon
           bash scripts/regress.sh --bin /tmp/phonon-arm64-${{ matrix.tier }} --model "${{ inputs.model || 'gemma2' }}" --allow-fallback --report regress-macos-arm64-${{ matrix.tier }}.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: regress-macos-arm64-${{ matrix.tier }}
