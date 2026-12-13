@@ -49,15 +49,13 @@ const (
 	slotReleaseSession                       = 95
 	slotReleaseValue                         = 96
 	slotReleaseTypeInfo                      = 98
-	slotReleaseTensorTypeAndShapeInfo        = 99
-	slotReleaseSessionOptions                = 100
-	slotSessionOptionsAppendExecutionProvROC = 153
-	slotSessionOptionsAppendExecutionProvCUD = 204
-	slotCreateCUDAProviderOptions            = 205
-	slotReleaseCUDAProviderOptions           = 208
-	slotSessionOptionsAppendExecutionProv    = 216
-	slotCreateROCMProviderOptions            = 255
-	slotReleaseROCMProviderOptions           = 258
+	slotReleaseTensorTypeAndShapeInfo            = 99
+	slotReleaseSessionOptions                    = 100
+	slotSessionOptionsAppendExecutionProvCUDA    = 204
+	slotCreateCUDAProviderOptions              = 205
+	slotReleaseCUDAProviderOptions             = 208
+	slotSessionOptionsAppendExecutionProvMIGraphX = 209
+	slotSessionOptionsAppendExecutionProv      = 216
 )
 
 const (
@@ -90,9 +88,7 @@ type ortAPI struct {
 	createCUDAOpts  func(out *uintptr) uintptr
 	appendCUDAV2    func(opts uintptr, cudaOpts uintptr) uintptr
 	releaseCUDAOpts func(cudaOpts uintptr)
-	createROCMOpts  func(out *uintptr) uintptr
-	appendROCM      func(opts uintptr, rocmOpts uintptr) uintptr
-	releaseROCMOpts func(rocmOpts uintptr)
+	appendMIGraphX  func(opts uintptr, migOpts unsafe.Pointer) uintptr
 
 	createSession  func(env uintptr, modelPath string, opts uintptr, out *uintptr) uintptr
 	releaseSession func(sess uintptr)
@@ -215,11 +211,9 @@ func loadORTAPI(path string) (*ortAPI, error) {
 
 	bindOpt(&api.appendEP, slotSessionOptionsAppendExecutionProv)
 	bindOpt(&api.createCUDAOpts, slotCreateCUDAProviderOptions)
-	bindOpt(&api.appendCUDAV2, slotSessionOptionsAppendExecutionProvCUD)
+	bindOpt(&api.appendCUDAV2, slotSessionOptionsAppendExecutionProvCUDA)
 	bindOpt(&api.releaseCUDAOpts, slotReleaseCUDAProviderOptions)
-	bindOpt(&api.createROCMOpts, slotCreateROCMProviderOptions)
-	bindOpt(&api.appendROCM, slotSessionOptionsAppendExecutionProvROC)
-	bindOpt(&api.releaseROCMOpts, slotReleaseROCMProviderOptions)
+	bindOpt(&api.appendMIGraphX, slotSessionOptionsAppendExecutionProvMIGraphX)
 
 	closeOnErr = false
 	return api, nil
@@ -232,6 +226,22 @@ func (a *ortAPI) statusErr(op string, status uintptr) error {
 	msg := a.getErrorMessage(status)
 	a.releaseStatus(status)
 	return fmt.Errorf("ort %s: %s", op, msg)
+}
+
+type ortMIGraphXProviderOptions struct {
+	deviceID                  int32
+	fp16Enable                int32
+	fp8Enable                 int32
+	int8Enable                int32
+	useNativeCalibrationTable int32
+	int8CalibrationTableName  uintptr
+	saveCompiledModel         int32
+	saveModelPath             uintptr
+	loadCompiledModel         int32
+	loadModelPath             uintptr
+	exhaustiveTune            bool
+	memLimit                  uintptr
+	arenaExtendStrategy       int32
 }
 
 func (a *ortAPI) appendExecutionProvider(opts uintptr, provider string) error {
@@ -253,16 +263,12 @@ func (a *ortAPI) appendExecutionProvider(opts uintptr, provider string) error {
 		}
 		defer a.releaseCUDAOpts(cudaOpts)
 		return a.statusErr("append CUDA", a.appendCUDAV2(opts, cudaOpts))
-	case "ROCm":
-		if a.createROCMOpts == nil || a.appendROCM == nil || a.releaseROCMOpts == nil {
-			return fmt.Errorf("ort ROCm: provider options unavailable")
+	case "MIGraphX":
+		if a.appendMIGraphX == nil {
+			return fmt.Errorf("ort MIGraphX: provider unavailable")
 		}
-		var rocmOpts uintptr
-		if err := a.statusErr("CreateROCMProviderOptions", a.createROCMOpts(&rocmOpts)); err != nil {
-			return err
-		}
-		defer a.releaseROCMOpts(rocmOpts)
-		return a.statusErr("append ROCm", a.appendROCM(opts, rocmOpts))
+		migOpts := ortMIGraphXProviderOptions{memLimit: ^uintptr(0)}
+		return a.statusErr("append MIGraphX", a.appendMIGraphX(opts, unsafe.Pointer(&migOpts)))
 	default:
 		return fmt.Errorf("unsupported execution provider %q", provider)
 	}

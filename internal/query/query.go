@@ -95,6 +95,7 @@ type Status struct {
 	ChunksEmbedded int    `json:"chunksEmbedded,omitempty"`
 	EmbedMs        int64  `json:"embedMs,omitempty"`
 	Accelerator    string `json:"accelerator,omitempty"`
+	Provider       string `json:"provider,omitempty"`
 	Model          string `json:"model,omitempty"`
 }
 

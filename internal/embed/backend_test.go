@@ -155,7 +155,7 @@ func TestSelectProviderNilLog(t *testing.T) {
 }
 
 func TestSelectProviderAllFail(t *testing.T) {
-	_, err := selectProvider([]string{"CUDA", "ROCm", "OpenVINO", "CPU"}, func(string) error {
+	_, err := selectProvider([]string{"CUDA", "MIGraphX", "OpenVINO", "CPU"}, func(string) error {
 		return fmt.Errorf("session unavailable")
 	}, func(string) { t.Fatal("logged on total failure") })
 	if err == nil || !strings.Contains(err.Error(), "session unavailable") {
@@ -169,8 +169,8 @@ func TestProvidersFor(t *testing.T) {
 	}{
 		{"darwin", "arm64", "CoreML,CPU"},
 		{"darwin", "amd64", "CPU"},
-		{"linux", "amd64", "CUDA,ROCm,OpenVINO,CPU"},
-		{"linux", "arm64", "CUDA,ROCm,OpenVINO,CPU"},
+		{"linux", "amd64", "CUDA,MIGraphX,OpenVINO,CPU"},
+		{"linux", "arm64", "CUDA,MIGraphX,OpenVINO,CPU"},
 		{"windows", "amd64", "CPU"},
 	}
 	for _, tc := range cases {

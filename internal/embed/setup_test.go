@@ -1,8 +1,10 @@
 package embed
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -498,20 +500,34 @@ func TestArtifactsPinnedAndArchive(t *testing.T) {
 	if Pinned("none") || Pinned("") || Pinned("unknown") {
 		t.Fatal("invalid or disabled model reported pinned")
 	}
-	if got := artifactsFor("windows", "amd64", "gemma2"); got != nil {
+	if got := artifactsFor("windows", "amd64", "", "gemma2"); got != nil {
 		t.Fatalf("unsupported platform got %+v", got)
 	}
 	for _, tc := range []struct {
-		goos, goarch, model, lib string
+		goos, goarch, accel, model string
+		wantRT                     []string
 	}{
-		{"darwin", "arm64", "gemma2", "libonnxruntime.dylib"},
-		{"darwin", "amd64", "gemma2", "libonnxruntime.dylib"},
-		{"linux", "amd64", "qwen3", "libonnxruntime.so"},
-		{"linux", "arm64", "qwen3", "libonnxruntime.so"},
+		{"darwin", "arm64", "CoreML", "gemma2", []string{"libonnxruntime.dylib"}},
+		{"darwin", "amd64", "", "gemma2", []string{"libonnxruntime.dylib"}},
+		{"linux", "amd64", "", "qwen3", []string{"libonnxruntime.so"}},
+		{"linux", "amd64", "OpenVINO", "qwen3", []string{"libonnxruntime.so"}},
+		{"linux", "amd64", "CUDA", "qwen3", []string{"libonnxruntime.so", "libonnxruntime_providers_shared.so", "libonnxruntime_providers_cuda.so"}},
+		{"linux", "amd64", "MIGraphX", "qwen3", []string{"libonnxruntime.so", "libonnxruntime_providers_shared.so", "libonnxruntime_providers_migraphx.so"}},
+		{"linux", "amd64", "MIGraphX", "gemma2", []string{"libonnxruntime.so", "libonnxruntime_providers_shared.so", "libonnxruntime_providers_migraphx.so"}},
+		{"linux", "arm64", "", "qwen3", []string{"libonnxruntime.so"}},
+		{"linux", "arm64", "CUDA", "qwen3", []string{"libonnxruntime.so"}},
 	} {
-		arts := artifactsFor(tc.goos, tc.goarch, tc.model)
-		if len(arts) == 0 || arts[0].Name != tc.lib {
-			t.Fatalf("%s/%s %s arts = %+v", tc.goos, tc.goarch, tc.model, arts)
+		arts := artifactsFor(tc.goos, tc.goarch, tc.accel, tc.model)
+		if len(arts) <= len(tc.wantRT) {
+			t.Fatalf("%s/%s/%s %s arts = %+v", tc.goos, tc.goarch, tc.accel, tc.model, arts)
+		}
+		for i, wantName := range tc.wantRT {
+			if arts[i].Name != wantName {
+				t.Fatalf("%s/%s/%s %s rt[%d] = %s, want %s", tc.goos, tc.goarch, tc.accel, tc.model, i, arts[i].Name, wantName)
+			}
+			if !isRuntimeArtifact(arts[i].Name) {
+				t.Fatalf("expected runtime routing for %s", arts[i].Name)
+			}
 		}
 		for _, a := range arts {
 			if !strings.HasPrefix(a.URL, "https://") || len(a.SHA256) != 64 {
@@ -635,6 +651,187 @@ func TestPrefetchZipExtraction(t *testing.T) {
 	}
 }
 
+func TestPrefetchMultiEntryArchiveDedup(t *testing.T) {
+	sumHex := func(b []byte) string {
+		d := sha256.Sum256(b)
+		return hex.EncodeToString(d[:])
+	}
+
+	files := map[string][]byte{
+		"ort.so":      []byte("main-ort-so-bytes"),
+		"shared.so":   []byte("shared-provider-bytes"),
+		"provider.so": []byte("gpu-provider-bytes"),
+	}
+
+	var tgzBuf bytes.Buffer
+	gw := gzip.NewWriter(&tgzBuf)
+	tw := tar.NewWriter(gw)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "pkg/libonnxruntime.so",
+		Typeflag: tar.TypeSymlink,
+		Linkname: "libonnxruntime.so.1.23.2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tgzMap := map[string]string{
+		"ort.so":      "pkg/libonnxruntime.so.1.23.2",
+		"shared.so":   "pkg/libonnxruntime_providers_shared.so",
+		"provider.so": "pkg/libonnxruntime_providers_cuda.so",
+	}
+	for k, entry := range tgzMap {
+		data := files[k]
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     entry,
+			Typeflag: tar.TypeReg,
+			Mode:     0o644,
+			Size:     int64(len(data)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tgzBytes := tgzBuf.Bytes()
+
+	var whlBuf bytes.Buffer
+	zw := zip.NewWriter(&whlBuf)
+	whlMap := map[string]string{
+		"ort.so":      "onnxruntime/capi/libonnxruntime.so.1.23.2",
+		"shared.so":   "onnxruntime/capi/libonnxruntime_providers_shared.so",
+		"provider.so": "onnxruntime/capi/libonnxruntime_providers_migraphx.so",
+	}
+	for k, entry := range whlMap {
+		fw, err := zw.Create(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(files[k]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	whlBytes := whlBuf.Bytes()
+
+	var tgzHits, whlHits int
+	corruptTgz := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cuda.tgz":
+			tgzHits++
+			if corruptTgz {
+				w.Write([]byte("not-gzip"))
+				return
+			}
+			w.Write(tgzBytes)
+		case "/migraphx.whl":
+			whlHits++
+			w.Write(whlBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Multi-entry .tgz fetches once for 3 runtime .so files.
+	cudaDir := t.TempDir()
+	cudaArts := []Artifact{
+		{Name: "libonnxruntime.so", URL: srv.URL + "/cuda.tgz", SHA256: sumHex(files["ort.so"]), ArchiveEntry: tgzMap["ort.so"], ArchiveSHA256: sumHex(tgzBytes)},
+		{Name: "libonnxruntime_providers_shared.so", URL: srv.URL + "/cuda.tgz", SHA256: sumHex(files["shared.so"]), ArchiveEntry: tgzMap["shared.so"], ArchiveSHA256: sumHex(tgzBytes)},
+		{Name: "libonnxruntime_providers_cuda.so", URL: srv.URL + "/cuda.tgz", SHA256: sumHex(files["provider.so"]), ArchiveEntry: tgzMap["provider.so"], ArchiveSHA256: sumHex(tgzBytes)},
+	}
+	if err := Prefetch(context.Background(), "gemma2", cudaDir, cudaArts, srv.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if tgzHits != 1 {
+		t.Fatalf("cuda tgzHits = %d, want 1", tgzHits)
+	}
+	for _, tc := range []struct {
+		name string
+		want []byte
+	}{
+		{"libonnxruntime.so", files["ort.so"]},
+		{"libonnxruntime_providers_shared.so", files["shared.so"]},
+		{"libonnxruntime_providers_cuda.so", files["provider.so"]},
+	} {
+		p := filepath.Join(cudaDir, "runtime", ortVersion, tc.name)
+		got, err := os.ReadFile(p)
+		if err != nil || !bytes.Equal(got, tc.want) {
+			t.Fatalf("%s = %q, err=%v", tc.name, got, err)
+		}
+	}
+	if matches, _ := filepath.Glob(filepath.Join(cudaDir, "runtime", ortVersion, "*.tmp.*")); len(matches) != 0 {
+		t.Fatalf("temp files left behind: %v", matches)
+	}
+	// Cache hit makes 0 requests.
+	if err := Prefetch(context.Background(), "gemma2", cudaDir, cudaArts, srv.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if tgzHits != 1 {
+		t.Fatalf("cache hit re-downloaded tgz, hits = %d", tgzHits)
+	}
+
+	// Missing entry in .tgz returns error and leaves no temp files.
+	missingDir := t.TempDir()
+	missingArt := cudaArts[0]
+	missingArt.ArchiveEntry = "pkg/libonnxruntime.so" // symlink in tarball, must not match TypeReg
+	if err := Prefetch(context.Background(), "gemma2", missingDir, []Artifact{missingArt}, srv.Client()); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("missing tgz entry err = %v", err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(missingDir, "runtime", ortVersion, "*.tmp.*")); len(matches) != 0 {
+		t.Fatalf("temp files left after missing entry: %v", matches)
+	}
+
+	// Corrupt .tgz SHA-256 fails and cleans up temp files.
+	corruptDir := t.TempDir()
+	corruptTgz = true
+	if err := Prefetch(context.Background(), "gemma2", corruptDir, cudaArts, srv.Client()); err == nil || !strings.Contains(err.Error(), "archive sha256 mismatch") {
+		t.Fatalf("corrupt tgz err = %v", err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(corruptDir, "runtime", ortVersion, "*.tmp.*")); len(matches) != 0 {
+		t.Fatalf("temp files left after corrupt tgz: %v", matches)
+	}
+
+	// 2. Multi-entry .whl fetches once for 3 runtime .so files.
+	migDir := t.TempDir()
+	migArts := []Artifact{
+		{Name: "libonnxruntime.so", URL: srv.URL + "/migraphx.whl", SHA256: sumHex(files["ort.so"]), ArchiveEntry: whlMap["ort.so"], ArchiveSHA256: sumHex(whlBytes)},
+		{Name: "libonnxruntime_providers_shared.so", URL: srv.URL + "/migraphx.whl", SHA256: sumHex(files["shared.so"]), ArchiveEntry: whlMap["shared.so"], ArchiveSHA256: sumHex(whlBytes)},
+		{Name: "libonnxruntime_providers_migraphx.so", URL: srv.URL + "/migraphx.whl", SHA256: sumHex(files["provider.so"]), ArchiveEntry: whlMap["provider.so"], ArchiveSHA256: sumHex(whlBytes)},
+	}
+	if err := Prefetch(context.Background(), "gemma2", migDir, migArts, srv.Client()); err != nil {
+		t.Fatal(err)
+	}
+	if whlHits != 1 {
+		t.Fatalf("whlHits = %d, want 1", whlHits)
+	}
+	for _, tc := range []struct {
+		name string
+		want []byte
+	}{
+		{"libonnxruntime.so", files["ort.so"]},
+		{"libonnxruntime_providers_shared.so", files["shared.so"]},
+		{"libonnxruntime_providers_migraphx.so", files["provider.so"]},
+	} {
+		p := filepath.Join(migDir, "runtime", ortVersion, tc.name)
+		got, err := os.ReadFile(p)
+		if err != nil || !bytes.Equal(got, tc.want) {
+			t.Fatalf("%s = %q, err=%v", tc.name, got, err)
+		}
+	}
+	if matches, _ := filepath.Glob(filepath.Join(migDir, "runtime", ortVersion, "*.tmp.*")); len(matches) != 0 {
+		t.Fatalf("temp files left behind in migDir: %v", matches)
+	}
+}
+
 func TestAccelFromDevices(t *testing.T) {
 	has := func(names ...string) func(string) bool {
 		set := map[string]bool{}
@@ -649,7 +846,7 @@ func TestAccelFromDevices(t *testing.T) {
 	}{
 		{"linux", "amd64", "nvidiactl", "CUDA", true},
 		{"linux", "amd64", "nvidia1", "CUDA", true},
-		{"linux", "amd64", "kfd", "ROCm", true},
+		{"linux", "amd64", "kfd", "MIGraphX", true},
 		{"linux", "amd64", "accel/accel0", "OpenVINO", true},
 		{"linux", "amd64", "dri/renderD128", "OpenVINO", true},
 		{"linux", "amd64", "", "", false},

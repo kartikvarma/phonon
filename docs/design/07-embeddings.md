@@ -79,13 +79,13 @@ At daemon boot, the backend probes execution providers (EPs) in descending order
 
 - **macOS (Apple Silicon):** `CoreML EP` (Apple Neural Engine NPU + Metal GPU) → `CPU EP`
 - **macOS (Intel):** `CPU EP`
-- **Linux:** `CUDA / TensorRT EP` → `ROCm EP` → `OpenVINO EP` (Intel NPU / iGPU) → `CPU EP`
+- **Linux:** `CUDA EP` → `MIGraphX EP` (AMD ROCm, pinned `onnxruntime_migraphx` wheel) → `OpenVINO EP` (Intel NPU / iGPU) → `CPU EP`
 
 *(Native Windows — DirectML, QNN, OpenVINO, `install.ps1` — is deferred to a future slice.)*
 
 If an accelerator EP fails session initialization or rejects a subgraph operator, the backend falls back to `CPU EP`, logs a single line to `<root>/.phonon/daemon.log`, and continues without restarting the daemon.
 
-`phonon status --json` exposes optional telemetry fields omitted when zero: `filesEmbedded`, `chunksEmbedded`, `embedMs`, `accelerator`, and `model`.
+`phonon status --json` exposes optional telemetry fields omitted when zero: `filesEmbedded`, `chunksEmbedded`, `embedMs`, `accelerator`, `provider`, and `model`.
 
 ## Install setup & background prefetch
 

@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,18 +179,30 @@ static FakeStatus* fake_AppendCUDA(FakeSessionOptions* opts, void* cuda_opts) {
     return NULL;
 }
 
-static FakeStatus* fake_CreateROCMProviderOptions(void** out) {
-    *out = calloc(1, 8);
-    return NULL;
-}
+typedef struct {
+    int device_id;
+    int migraphx_fp16_enable;
+    int migraphx_fp8_enable;
+    int migraphx_int8_enable;
+    int migraphx_use_native_calibration_table;
+    const char* migraphx_int8_calibration_table_name;
+    int migraphx_save_compiled_model;
+    const char* migraphx_save_model_path;
+    int migraphx_load_compiled_model;
+    const char* migraphx_load_model_path;
+    bool migraphx_exhaustive_tune;
+    size_t migraphx_mem_limit;
+    int migraphx_arena_extend_strategy;
+} FakeMIGraphXProviderOptions;
 
-static void fake_ReleaseROCMProviderOptions(void* p) {
-    free(p);
-}
-
-static FakeStatus* fake_AppendROCM(FakeSessionOptions* opts, void* rocm_opts) {
-    (void)rocm_opts;
-    snprintf(opts->last_ep, sizeof(opts->last_ep), "%s", "ROCm");
+static FakeStatus* fake_AppendMIGraphX(FakeSessionOptions* opts, const FakeMIGraphXProviderOptions* mig_opts) {
+    if (!opts || !mig_opts) {
+        return make_status(1, "invalid MIGraphX options");
+    }
+    if (mig_opts->migraphx_mem_limit != SIZE_MAX) {
+        return make_status(1, "unexpected migraphx_mem_limit");
+    }
+    snprintf(opts->last_ep, sizeof(opts->last_ep), "%s", "MIGraphX");
     return NULL;
 }
 
@@ -573,13 +586,11 @@ static void init_table(void) {
     g_ort_api[98] = (void*)fake_ReleaseTypeInfo;
     g_ort_api[99] = (void*)fake_ReleaseTensorTypeAndShapeInfo;
     g_ort_api[100] = (void*)fake_ReleaseSessionOptions;
-    g_ort_api[153] = (void*)fake_AppendROCM;
     g_ort_api[204] = (void*)fake_AppendCUDA;
     g_ort_api[205] = (void*)fake_CreateCUDAProviderOptions;
     g_ort_api[208] = (void*)fake_ReleaseCUDAProviderOptions;
+    g_ort_api[209] = (void*)fake_AppendMIGraphX;
     g_ort_api[216] = (void*)fake_AppendExecutionProvider;
-    g_ort_api[255] = (void*)fake_CreateROCMProviderOptions;
-    g_ort_api[258] = (void*)fake_ReleaseROCMProviderOptions;
 }
 
 static void* fake_GetApi(uint32_t version) {

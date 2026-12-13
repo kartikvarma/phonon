@@ -48,7 +48,7 @@ Provider order, first session that loads wins:
 
 - macOS arm64: CoreML, then CPU
 - macOS amd64: CPU
-- Linux: CUDA, then ROCm, then OpenVINO, then CPU
+- Linux: CUDA, then MIGraphX, then OpenVINO, then CPU
 - Anything else: CPU
 
 `log` receives one line when an accelerator provider fails and the CPU provider is used. A nil `log` drops the line.

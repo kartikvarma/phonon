@@ -289,7 +289,7 @@ func acceleratorFor(provider string) string {
 	switch provider {
 	case "CoreML", "OpenVINO":
 		return "npu"
-	case "CUDA", "ROCm":
+	case "CUDA", "MIGraphX":
 		return "gpu"
 	case "CPU":
 		return "cpu"

@@ -1,8 +1,10 @@
 package embed
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bufio"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -105,9 +107,15 @@ func Prefetch(ctx context.Context, model, cacheDir string, artifacts []Artifact,
 	if client == nil {
 		client = prefetchHTTPClient()
 	}
+	archives := map[string]string{}
+	defer func() {
+		for _, p := range archives {
+			_ = os.Remove(p)
+		}
+	}()
 	n := len(artifacts)
 	for i, a := range artifacts {
-		if err := downloadArtifact(ctx, client, a, artifactPath(cacheDir, model, a.Name), progressPath, i, n); err != nil {
+		if err := downloadArtifact(ctx, client, a, artifactPath(cacheDir, model, a.Name), progressPath, i, n, archives); err != nil {
 			return err
 		}
 	}
@@ -146,14 +154,18 @@ func prefetchHTTPClient() *http.Client {
 	}
 }
 
+func isRuntimeArtifact(name string) bool {
+	return strings.HasPrefix(name, "libonnxruntime") && (strings.HasSuffix(name, ".dylib") || strings.HasSuffix(name, ".so"))
+}
+
 func artifactPath(cacheDir, model, name string) string {
-	if name == "libonnxruntime.dylib" || name == "libonnxruntime.so" {
+	if isRuntimeArtifact(name) {
 		return filepath.Join(cacheDir, "runtime", ortVersion, name)
 	}
 	return filepath.Join(cacheDir, "models", model, name)
 }
 
-func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest, progressPath string, index, n int) error {
+func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest, progressPath string, index, n int, archives map[string]string) error {
 	base := 0
 	span := 100
 	if n > 0 {
@@ -168,50 +180,35 @@ func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest
 		writeProgress(progressPath, base+span)
 		return nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download %s: %s", a.Name, resp.Status)
-	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
 	pid := strconv.Itoa(os.Getpid())
 	tmp := dest + ".tmp." + pid
-	dlPath := tmp
-	if a.ArchiveEntry != "" {
-		dlPath = dest + ".archive.tmp." + pid
-		defer os.Remove(dlPath)
-	}
-	f, err := os.Create(dlPath)
-	if err != nil {
-		return err
-	}
-	if err := copyProgress(f, resp.Body, resp.ContentLength, progressPath, base, span); err != nil {
-		f.Close()
-		os.Remove(dlPath)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(dlPath)
-		return err
-	}
-	if a.ArchiveEntry != "" {
-		arcSum, err := hashFile(dlPath)
-		if err != nil {
+	if a.ArchiveEntry == "" {
+		if err := downloadToFile(ctx, client, a.URL, a.Name, tmp, progressPath, base, span); err != nil {
 			return err
 		}
-		if !strings.EqualFold(arcSum, strings.TrimSpace(a.ArchiveSHA256)) {
-			return fmt.Errorf("archive sha256 mismatch for %s", a.Name)
+	} else {
+		arcKey := a.URL + "\x00" + strings.ToLower(strings.TrimSpace(a.ArchiveSHA256))
+		dlPath, cached := archives[arcKey]
+		if !cached {
+			dlPath = dest + ".archive.tmp." + pid
+			if err := downloadToFile(ctx, client, a.URL, a.Name, dlPath, progressPath, base, span); err != nil {
+				return err
+			}
+			arcSum, err := hashFile(dlPath)
+			if err != nil {
+				os.Remove(dlPath)
+				return err
+			}
+			if !strings.EqualFold(arcSum, strings.TrimSpace(a.ArchiveSHA256)) {
+				os.Remove(dlPath)
+				return fmt.Errorf("archive sha256 mismatch for %s", a.Name)
+			}
+			archives[arcKey] = dlPath
 		}
-		if err := extractZipEntry(dlPath, a.ArchiveEntry, tmp); err != nil {
+		if err := extractArchiveEntry(dlPath, a.ArchiveEntry, tmp); err != nil {
 			return err
 		}
 	}
@@ -231,6 +228,75 @@ func downloadArtifact(ctx context.Context, client *http.Client, a Artifact, dest
 	return nil
 }
 
+func downloadToFile(ctx context.Context, client *http.Client, rawURL, name, destPath, progressPath string, base, span int) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download %s: %s", name, resp.Status)
+	}
+	f, err := os.Create(destPath)
+	if err != nil {
+		return err
+	}
+	if err := copyProgress(f, resp.Body, resp.ContentLength, progressPath, base, span); err != nil {
+		f.Close()
+		os.Remove(destPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(destPath)
+		return err
+	}
+	return nil
+}
+
+func extractArchiveEntry(archivePath, entryName, destPath string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	var magic [2]byte
+	n, readErr := io.ReadFull(f, magic[:])
+	f.Close()
+	if readErr == nil && n == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		return extractTarGzEntry(archivePath, entryName, destPath)
+	}
+	return extractZipEntry(archivePath, entryName, destPath)
+}
+
+func extractTarGzEntry(archivePath, entryName, destPath string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return fmt.Errorf("archive entry %q missing", entryName)
+		}
+		if err != nil {
+			return err
+		}
+		if hdr.Typeflag == tar.TypeReg && hdr.Name == entryName {
+			return writeStreamFile(destPath, tr)
+		}
+	}
+}
+
 func extractZipEntry(archivePath, entryName, destPath string) error {
 	zr, err := zip.OpenReader(archivePath)
 	if err != nil {
@@ -246,22 +312,26 @@ func extractZipEntry(archivePath, entryName, destPath string) error {
 			return err
 		}
 		defer rc.Close()
-		out, err := os.Create(destPath)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, rc); err != nil {
-			out.Close()
-			os.Remove(destPath)
-			return err
-		}
-		if err := out.Close(); err != nil {
-			os.Remove(destPath)
-			return err
-		}
-		return nil
+		return writeStreamFile(destPath, rc)
 	}
 	return fmt.Errorf("archive entry %q missing", entryName)
+}
+
+func writeStreamFile(destPath string, r io.Reader) error {
+	out, err := os.Create(destPath)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, r); err != nil {
+		out.Close()
+		os.Remove(destPath)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(destPath)
+		return err
+	}
+	return nil
 }
 
 var (
@@ -588,7 +658,7 @@ func accelFromDevices(goos, goarch string, exists func(string) bool) (bool, stri
 			return true, "CUDA"
 		}
 		if exists("kfd") {
-			return true, "ROCm"
+			return true, "MIGraphX"
 		}
 		if exists("accel/accel0") || exists("dri/renderD128") {
 			return true, "OpenVINO"
