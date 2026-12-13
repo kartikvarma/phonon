@@ -3,7 +3,7 @@ module phonon
 go 1.26.12
 
 require (
-	github.com/dlclark/regexp2/v2 v2.5.1
+	github.com/dlclark/regexp2/v2 v2.14.0
 	github.com/ebitengine/purego v0.11.3
 	github.com/fsnotify/fsnotify v1.9.0
 	github.com/tiktoken-go/tokenizer v0.10.0
