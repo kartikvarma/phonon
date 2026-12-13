@@ -39,7 +39,9 @@ jobs:
           go build -tags "noembed notreesitter" -o phonon-noembed ./cmd/phonon
           rm -f phonon phonon-noembed
       - name: Installer self-test
-        run: bash install-agents.sh --test
+        run: |
+          bash install.sh --test
+          bash install-agents.sh --test
 
   test-treesitter:
     runs-on: ${{ matrix.os }}
