@@ -1,0 +1,203 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          check-latest: true
+      - name: Vet (notreesitter)
+        run: go vet -tags notreesitter ./...
+      - name: Unit tests (race, notreesitter)
+        run: go test -count=1 -race -tags notreesitter ./...
+      - name: Unit tests (noembed, notreesitter)
+        run: go test -count=1 -tags "noembed notreesitter" ./...
+      - name: Build variants
+        run: |
+          go build -tags notreesitter -o phonon ./cmd/phonon
+          go build -tags "noembed notreesitter" -o phonon-noembed ./cmd/phonon
+          rm -f phonon phonon-noembed
+      - name: Installer self-test
+        run: |
+          bash install.sh --test
+          bash install-agents.sh --test
+
+  test-treesitter:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          check-latest: true
+      - name: Vet (cgo)
+        run: go vet ./...
+      - name: Unit tests (race, cgo)
+        run: go test -count=1 -race ./...
+      - name: Build default binary
+        run: |
+          go build -o phonon ./cmd/phonon
+          rm -f phonon
+
+  integration:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          check-latest: true
+      - name: Build phonon
+        run: go build -tags notreesitter -o /tmp/phonon-ci-bin ./cmd/phonon
+      - name: Run offline CLI and MCP smoke test
+        run: |
+          set -euo pipefail
+          tmp_base=$(mktemp -d /tmp/phonon-ci.XXXXXX)
+          repo="$tmp_base/repo"
+          mkdir -p "$repo"
+          export PHONON_CONFIG_DIR="$tmp_base/config"
+          export PHONON_CACHE_DIR="$tmp_base/cache"
+          export PHONON_MODEL=none
+
+          cleanup() {
+            if [ -f "$repo/.phonon/daemon.pid" ]; then
+              kill "$(cat "$repo/.phonon/daemon.pid")" 2>/dev/null || true
+            fi
+            rm -rf "$tmp_base" /tmp/phonon-ci-bin
+          }
+          trap cleanup EXIT
+
+          cat >"$repo/auth.go" <<'EOF'
+          package main
+
+          func VerifyToken(tok string) bool {
+          	return checkSig(tok)
+          }
+
+          func checkSig(tok string) bool {
+          	return len(tok) > 3
+          }
+          EOF
+
+          cat >"$repo/main.go" <<'EOF'
+          package main
+
+          func main() {
+          	_ = VerifyToken("abcd")
+          }
+          EOF
+
+          /tmp/phonon-ci-bin status --root "$repo" | grep -q "phase:"
+          for _ in $(seq 1 100); do
+            if /tmp/phonon-ci-bin status --json --root "$repo" | grep -q '"phase":"ready"'; then
+              break
+            fi
+            sleep 0.05
+          done
+          /tmp/phonon-ci-bin status --json --root "$repo" | grep -q '"phase":"ready"'
+
+          /tmp/phonon-ci-bin find auth --root "$repo" | grep -q "auth.go"
+          /tmp/phonon-ci-bin search VerifyToken --root "$repo" | grep -q "auth.go"
+          /tmp/phonon-ci-bin search VerifyToken --semantic --root "$repo" | grep -q "VerifyToken"
+          /tmp/phonon-ci-bin define VerifyToken --root "$repo" | grep -q "auth.go"
+          /tmp/phonon-ci-bin callers VerifyToken --root "$repo" | grep -q "phase: ready"
+          /tmp/phonon-ci-bin map VerifyToken --root "$repo" | grep -q "VerifyToken"
+          /tmp/phonon-ci-bin pack VerifyToken --root "$repo" | grep -q "focal\["
+          /tmp/phonon-ci-bin tokens VerifyToken --format ids --json --root "$repo" | grep -q '"format":"ids"'
+          /tmp/phonon-ci-bin tokens VerifyToken --format vec --json --root "$repo" | grep -q '"format":"vec"'
+
+          mcp_out=$(printf '%s\n%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"find","arguments":{"query":"auth","scope":"path","limit":10}}}' \
+            | /tmp/phonon-ci-bin mcp --root "$repo")
+          printf '%s\n' "$mcp_out" | grep -q 'pack_context'
+          printf '%s\n' "$mcp_out" | grep -q 'auth.go'
+
+          pid=$(cat "$repo/.phonon/daemon.pid")
+          kill -TERM "$pid"
+          for _ in $(seq 1 100); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              break
+            fi
+            sleep 0.05
+          done
+          test ! -e "$repo/.phonon/daemon.sock"
+          test -z "$(find "$repo/.phonon/tmp" -name 'vec-*.bin' 2>/dev/null || true)"
+
+  release-package:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          check-latest: true
+      - name: Build and pack release archive
+        run: |
+          set -euo pipefail
+          rm -rf stage dist
+          mkdir -p stage/skills/phonon dist
+          go build -tags notreesitter -o stage/phonon ./cmd/phonon
+          cp install-agents.sh stage/install-agents.sh
+          cp skills/phonon/SKILL.md stage/skills/phonon/SKILL.md
+          chmod 755 stage/phonon stage/install-agents.sh
+          tar -C stage -czf dist/phonon_ci_linux_amd64.tar.gz phonon install-agents.sh skills
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-ci-linux-amd64
+          path: dist/phonon_ci_linux_amd64.tar.gz
+
+  release-verify:
+    needs: [release-package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-ci-linux-amd64
+          path: dist
+      - name: Verify archive contents and checksum
+        run: |
+          set -euo pipefail
+          tar_list=$(tar -tzf dist/phonon_ci_linux_amd64.tar.gz)
+          for req in phonon install-agents.sh skills/phonon/SKILL.md; do
+            printf '%s\n' "$tar_list" | grep -qx "$req"
+          done
+          (cd dist && sha256sum phonon_ci_linux_amd64.tar.gz > checksums.txt && sha256sum -c checksums.txt)

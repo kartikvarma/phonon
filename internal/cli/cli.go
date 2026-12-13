@@ -10,13 +10,27 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
 	"phonon/internal/daemon"
+	"phonon/internal/embed"
 	"phonon/internal/mcp"
 	"phonon/internal/query"
 )
+
+var spawnPrefetch = embed.SpawnPrefetch
+
+// modelPinned reports whether the artifact table has URL and SHA-256 pins.
+var modelPinned = embed.Pinned
+
+var prefetchArtifacts = embed.Artifacts
+
+// openSetupTTY is the model prompt. Production opens /dev/tty so `curl | bash` still asks.
+var openSetupTTY = func() (io.ReadWriteCloser, error) {
+	return os.OpenFile("/dev/tty", os.O_RDWR, 0)
+}
 
 // Run executes one invocation. args does not include the program name.
 func Run(args []string, stdout io.Writer) int {
@@ -39,8 +53,16 @@ func Run(args []string, stdout io.Writer) int {
 		return runCallers(args[1:], stdout)
 	case "map":
 		return runMap(args[1:], stdout)
+	case "pack":
+		return runPack(args[1:], stdout)
+	case "tokens":
+		return runTokens(args[1:], stdout)
 	case "status":
 		return runStatus(args[1:], stdout, false)
+	case "setup":
+		return runSetup(args[1:], stdout)
+	case "prefetch":
+		return runPrefetch(args[1:], stdout)
 	case "mcp":
 		return runMCP(args[1:], stdout)
 	default:
@@ -74,6 +96,143 @@ func runMCP(args []string, stdout io.Writer) int {
 		return rootMissing(stdout)
 	}
 	if err := mcp.Serve(context.Background(), root, os.Stdin, stdout); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func runSetup(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "model")
+	if code := rejectUnknown(args, stdout, "model", "yes", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	model := fs.String("model", "", "gemma2, qwen3, or none")
+	yes := fs.Bool("yes", false, "skip the prompt")
+	help := fs.Bool("help", false, "show help")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, setupHelp)
+			return 0
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, setupHelp)
+		return 0
+	}
+	if len(fs.Args()) > 0 {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: "unexpected argument"}}))
+		return 2
+	}
+	id, err := selectModel(*model, *yes)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 2
+	}
+	spec, err := embed.Lookup(id)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 2
+	}
+	dims := spec.DefaultDims
+	if dims == 0 {
+		dims = 256
+	}
+	if err := embed.SaveConfig(embed.Config{Model: id, Dims: dims, Accelerator: "auto"}); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
+		return 1
+	}
+	if id == "none" {
+		return 0
+	}
+	if !modelPinned(id) {
+		fmt.Fprint(stdout, "prefetch skipped: artifact digests are not pinned\n")
+		return 0
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
+		return 1
+	}
+	if err := spawnPrefetch(exe, id); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
+		return 1
+	}
+	return 0
+}
+
+func selectModel(flagModel string, yes bool) (string, error) {
+	h := embed.Probe()
+	if flagModel != "" {
+		return embed.Choose(h, flagModel, nil)
+	}
+	if !yes {
+		if tty, err := openSetupTTY(); err == nil {
+			defer tty.Close()
+			fmt.Fprint(tty, embed.OfferText(h))
+			fmt.Fprint(tty, "Select model [1]: ")
+			return embed.Choose(h, "", tty)
+		}
+	}
+	m := os.Getenv("PHONON_MODEL")
+	if m == "" {
+		m = "gemma2"
+	}
+	return embed.Choose(h, m, nil)
+}
+
+func runPrefetch(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "model")
+	if code := rejectUnknown(args, stdout, "model", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("prefetch", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	model := fs.String("model", "", "gemma2 or qwen3")
+	help := fs.Bool("help", false, "show help")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, prefetchHelp)
+			return 0
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, prefetchHelp)
+		return 0
+	}
+	if len(fs.Args()) > 0 {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: "unexpected argument"}}))
+		return 2
+	}
+	id := *model
+	if id == "" {
+		if cfg, err := embed.LoadConfig(); err == nil {
+			id = cfg.Model
+		}
+	}
+	if id == "" {
+		id = os.Getenv("PHONON_MODEL")
+	}
+	if id == "" || id == "none" {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: "no model to prefetch"}}))
+		return 2
+	}
+	if _, err := embed.Lookup(id); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 2
+	}
+	cache, err := embed.CacheDir()
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
+		return 1
+	}
+	if err := embed.Prefetch(context.Background(), id, cache, prefetchArtifacts(id), nil); err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "io_error", Message: err.Error()}}))
 		return 1
 	}
 	return 0
@@ -190,7 +349,7 @@ func runFind(args []string, stdout io.Writer) int {
 
 func runSearch(args []string, stdout io.Writer) int {
 	args = reorderFlags(args, "root", "glob", "fields")
-	if code := rejectUnknown(args, stdout, "root", "regex", "case", "word", "glob", "partial", "full", "fields", "json", "help", "h"); code != 0 {
+	if code := rejectUnknown(args, stdout, "root", "regex", "case", "word", "glob", "partial", "full", "semantic", "fields", "json", "help", "h"); code != 0 {
 		return code
 	}
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
@@ -202,6 +361,7 @@ func runSearch(args []string, stdout io.Writer) int {
 	glob := fs.String("glob", "", "path pattern")
 	partial := fs.Bool("partial", false, "search before trigrams finish")
 	full := fs.Bool("full", false, "include pre, post, and symbol")
+	semantic := fs.Bool("semantic", false, "rank symbols with vectors and PageRank")
 	fields := fs.String("fields", "", "extra columns")
 	asJSON := fs.Bool("json", false, "print the socket object")
 	help := fs.Bool("help", false, "show flags")
@@ -223,7 +383,7 @@ func runSearch(args []string, stdout io.Writer) int {
 	}
 	req := query.Request{
 		Op: "search", Query: strings.Join(fs.Args(), " "), Regex: *regex, Case: *caseSensitive,
-		Word: *word, Glob: *glob, Partial: *partial,
+		Word: *word, Glob: *glob, Partial: *partial, Semantic: *semantic,
 	}
 	resp, err := query.Call(root, req)
 	if err != nil {
@@ -317,14 +477,15 @@ func runCallers(args []string, stdout io.Writer) int {
 }
 
 func runMap(args []string, stdout io.Writer) int {
-	args = reorderFlags(args, "root", "tokens", "fields")
-	if code := rejectUnknown(args, stdout, "root", "tokens", "fields", "json", "help", "h"); code != 0 {
+	args = reorderFlags(args, "root", "tokens", "tokenizer", "fields")
+	if code := rejectUnknown(args, stdout, "root", "tokens", "tokenizer", "fields", "json", "help", "h"); code != 0 {
 		return code
 	}
 	fs := flag.NewFlagSet("map", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	rootFlag := fs.String("root", "", "worktree root")
 	tokens := fs.Int("tokens", 0, "token budget")
+	tokenizer := fs.String("tokenizer", "", "tokenizer name or path")
 	fields := fs.String("fields", "", "extra columns")
 	asJSON := fs.Bool("json", false, "print the socket object")
 	help := fs.Bool("help", false, "show flags")
@@ -344,12 +505,136 @@ func runMap(args []string, stdout io.Writer) int {
 	if err != nil {
 		return rootMissing(stdout)
 	}
-	resp, err := query.Call(root, query.Request{Op: "map", Query: strings.Join(fs.Args(), " "), Budget: *tokens})
+	tokSpec, err := resolveTokenizerSpec(*tokenizer)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 1
+	}
+	resp, err := query.Call(root, query.Request{Op: "map", Query: strings.Join(fs.Args(), " "), Budget: *tokens, Tokenizer: tokSpec})
 	if err != nil {
 		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
 		return 1
 	}
 	return writeResp(stdout, resp, *asJSON, query.FormatMap(resp, splitFields(*fields)...))
+}
+
+func runPack(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "root", "tokens", "tokenizer", "focal", "fields")
+	if code := rejectUnknown(args, stdout, "root", "tokens", "tokenizer", "prune", "focal", "partial", "fields", "json", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("pack", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	tokens := fs.Int("tokens", 0, "token budget")
+	tokenizer := fs.String("tokenizer", "", "tokenizer name or path")
+	prune := fs.Bool("prune", false, "strip comment lines and extra blank lines")
+	focal := fs.Int("focal", 0, "tier 1 budget percentage")
+	partial := fs.Bool("partial", false, "pack before symbols finish")
+	fields := fs.String("fields", "", "focal columns")
+	asJSON := fs.Bool("json", false, "print the socket object")
+	help := fs.Bool("help", false, "show flags")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, packHelp)
+			return 0
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, packHelp)
+		return 0
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return rootMissing(stdout)
+	}
+	if *tokens < 0 {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: "tokens must be non-negative"}}))
+		return 1
+	}
+	if *focal < 0 || *focal > 100 {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: "focal must be between 0 and 100"}}))
+		return 1
+	}
+	tokSpec, err := resolveTokenizerSpec(*tokenizer)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 1
+	}
+	resp, err := query.Call(root, query.Request{
+		Op:        "pack",
+		Query:     strings.Join(fs.Args(), " "),
+		Budget:    *tokens,
+		Tokenizer: tokSpec,
+		Prune:     *prune,
+		Focal:     *focal,
+		Partial:   *partial,
+	})
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
+		return 1
+	}
+	return writeResp(stdout, resp, *asJSON, query.FormatPack(resp, splitFields(*fields)))
+}
+
+func runTokens(args []string, stdout io.Writer) int {
+	args = reorderFlags(args, "root", "format", "dtype", "tokens", "tokenizer")
+	if code := rejectUnknown(args, stdout, "root", "format", "dtype", "tokens", "tokenizer", "prune", "partial", "json", "help", "h"); code != 0 {
+		return code
+	}
+	fs := flag.NewFlagSet("tokens", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	rootFlag := fs.String("root", "", "worktree root")
+	format := fs.String("format", "ids", "export format (ids or vec)")
+	dtype := fs.String("dtype", "fp16", "vector dtype (fp16 or int8)")
+	tokens := fs.Int("tokens", 0, "token budget")
+	tokenizer := fs.String("tokenizer", "", "tokenizer name or path")
+	prune := fs.Bool("prune", false, "strip comment lines and extra blank lines")
+	partial := fs.Bool("partial", false, "export before symbols finish")
+	asJSON := fs.Bool("json", false, "print the socket object")
+	help := fs.Bool("help", false, "show flags")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprint(stdout, tokensHelp)
+			return 0
+		}
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "unknown_flag", Message: err.Error()}}))
+		return 2
+	}
+	if *help {
+		fmt.Fprint(stdout, tokensHelp)
+		return 0
+	}
+	root, err := resolveRoot(*rootFlag)
+	if err != nil {
+		return rootMissing(stdout)
+	}
+	if *tokens < 0 {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: "tokens must be non-negative"}}))
+		return 1
+	}
+	tokSpec, err := resolveTokenizerSpec(*tokenizer)
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "invalid_query", Message: err.Error()}}))
+		return 1
+	}
+	resp, err := query.Call(root, query.Request{
+		Op:        "tokens",
+		Query:     strings.Join(fs.Args(), " "),
+		Format:    *format,
+		DType:     *dtype,
+		Budget:    *tokens,
+		Tokenizer: tokSpec,
+		Prune:     *prune,
+		Partial:   *partial,
+	})
+	if err != nil {
+		fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "not_ready", Message: err.Error()}}))
+		return 1
+	}
+	return writeResp(stdout, resp, *asJSON, query.FormatTokens(resp))
 }
 
 func writeResp(stdout io.Writer, resp query.Response, asJSON bool, text string) int {
@@ -416,6 +701,15 @@ func resolveRoot(flagRoot string) (string, error) {
 func rootMissing(stdout io.Writer) int {
 	fmt.Fprint(stdout, query.FormatError(query.Response{Error: &query.Error{Code: "root_missing", Message: "root is not a directory"}}))
 	return 1
+}
+
+func resolveTokenizerSpec(spec string) (string, error) {
+	switch spec {
+	case "", "o200k_base", "cl100k_base":
+		return spec, nil
+	default:
+		return filepath.Abs(spec)
+	}
 }
 
 func reorderFlags(args []string, valued ...string) []string {
@@ -487,10 +781,20 @@ phonon find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields
 phonon search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
 phonon define NAME [--root PATH] [--fields LIST] [--json]
 phonon callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
-phonon map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
+phonon map [QUERY] [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--fields LIST] [--json]
+phonon pack QUERY [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--prune] [--focal N] [--partial] [--fields LIST] [--json]
+phonon tokens QUERY [--root PATH] [--format ids|vec] [--dtype fp16|int8] [--tokens N] [--tokenizer NAME|PATH] [--prune] [--partial] [--json]
 phonon status [--root PATH] [--json]
+phonon setup [--model gemma2|qwen3|none] [--yes]
+phonon prefetch [--model gemma2|qwen3]
 phonon mcp --root PATH
 phonon daemon --root PATH
+`
+
+const setupHelp = `phonon setup [--model gemma2|qwen3|none] [--yes]
+`
+
+const prefetchHelp = `phonon prefetch [--model gemma2|qwen3]
 `
 
 const defineHelp = `phonon define NAME [--root PATH] [--partial] [--fields LIST] [--json]
@@ -499,13 +803,19 @@ const defineHelp = `phonon define NAME [--root PATH] [--partial] [--fields LIST]
 const callersHelp = `phonon callers NAME [--root PATH] [--out] [--depth N] [--path REL] [--line N] [--fields LIST] [--json]
 `
 
-const mapHelp = `phonon map [QUERY] [--root PATH] [--tokens N] [--fields LIST] [--json]
+const mapHelp = `phonon map [QUERY] [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--fields LIST] [--json]
+`
+
+const packHelp = `phonon pack QUERY [--root PATH] [--tokens N] [--tokenizer NAME|PATH] [--prune] [--focal N] [--partial] [--fields LIST] [--json]
+`
+
+const tokensHelp = `phonon tokens QUERY [--root PATH] [--format ids|vec] [--dtype fp16|int8] [--tokens N] [--tokenizer NAME|PATH] [--prune] [--partial] [--json]
 `
 
 const findHelp = `phonon find QUERY [--root PATH] [--scope path|symbol|both] [--limit N] [--fields LIST] [--json]
 `
 
-const searchHelp = `phonon search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--fields LIST] [--json]
+const searchHelp = `phonon search QUERY [--root PATH] [--regex] [--case] [--word] [--glob PATTERN] [--partial] [--full] [--semantic] [--fields LIST] [--json]
 `
 
 const mcpHelp = `phonon mcp --root PATH

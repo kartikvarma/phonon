@@ -185,7 +185,7 @@ func writeBinaryPayload(path string, view *Snapshot) ([32]byte, error) {
 	binary.LittleEndian.PutUint64(hdr[72:80], edgesOff)
 	binary.LittleEndian.PutUint64(hdr[80:88], totalSize)
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return zero, err
 	}

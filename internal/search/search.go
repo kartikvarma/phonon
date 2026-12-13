@@ -148,7 +148,7 @@ func Search(ctx context.Context, root string, view *store.Snapshot, opts Opts) (
 	if opts.MaxPerFile > maxHits {
 		opts.MaxPerFile = maxHits
 	}
-	glob, err := compileGlob(opts.Glob)
+	glob, err := CompileGlob(opts.Glob)
 	if err != nil {
 		return Result{}, err
 	}
@@ -723,7 +723,8 @@ func containsAll(sets [][]string, sub string) bool {
 	return true
 }
 
-func compileGlob(pat string) (*regexp.Regexp, error) {
+// CompileGlob returns the path matcher search uses. An empty pattern matches everything.
+func CompileGlob(pat string) (*regexp.Regexp, error) {
 	if pat == "" {
 		return nil, nil
 	}

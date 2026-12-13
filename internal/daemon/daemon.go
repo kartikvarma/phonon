@@ -18,6 +18,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"golang.org/x/sys/unix"
 
+	"phonon/internal/embed"
 	"phonon/internal/fuzzy"
 	"phonon/internal/grammar"
 	"phonon/internal/index"
@@ -25,6 +26,8 @@ import (
 	"phonon/internal/search"
 	"phonon/internal/store"
 	"phonon/internal/symbols"
+	"phonon/internal/tokens"
+	"phonon/internal/vectors"
 )
 
 const defaultWait = 30 * time.Second
@@ -61,6 +64,42 @@ type Daemon struct {
 	indexBytes int64
 	logMu      sync.Mutex
 	logPath    string
+
+	embedMu    sync.Mutex
+	embedPath  string
+	embedMod   time.Time
+	embedSize  int64
+	embedEnv   string
+	embedCfg   embed.Config
+	embedCfgOK bool
+
+	// Embedding pass state. embedRun serializes passes; the rest is under mu.
+	openBackend      func(embed.ModelSpec) (embed.Backend, error)
+	backendMu        sync.Mutex
+	backend          embed.Backend
+	backendModel     string
+	backendDims      int
+	embedQuiet       time.Duration
+	embedKick        chan struct{}
+	embedRun         sync.Mutex
+	embedFull        bool
+	embedDirty       map[uint32]bool
+	embedding        bool
+	embedUnavailable bool
+	chunksDone       int
+	chunksTotal      int
+	filesEmbedded    int
+	chunksEmbedded   int
+	embedMs          int64
+	vecs              *vectors.Set
+	vecModel          string
+	vecDims           int
+	vecInlineMax      int
+	vecTmpTTL         time.Duration
+	rootMu            sync.RWMutex
+	rootFile          *os.File
+	afterStateDirOpen func()
+	beforeTmpRename   func()
 }
 
 // New returns a daemon for root. Root must be a directory.
@@ -76,13 +115,25 @@ func New(root string) (*Daemon, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("root is not a directory")
 	}
-	return &Daemon{
-		root:  abs,
-		store: store.New(),
-		wait:  defaultWait,
-		ready: make(chan struct{}),
-		cache: grammar.Default(),
-	}, nil
+	d := &Daemon{
+		root:       abs,
+		store:      store.New(),
+		wait:       defaultWait,
+		ready:      make(chan struct{}),
+		cache:      grammar.Default(),
+		embedQuiet: 750 * time.Millisecond,
+		embedKick:  make(chan struct{}, 1),
+		embedDirty: map[uint32]bool{},
+		vecTmpTTL:  defaultVecTmpTTL,
+	}
+	d.openBackend = func(spec embed.ModelSpec) (embed.Backend, error) {
+		dir, err := embed.CacheDir()
+		if err != nil {
+			return nil, err
+		}
+		return embed.OpenBackend(spec, dir, func(line string) { d.logf("WARN stage=embed %s", line) })
+	}
+	return d, nil
 }
 
 // Serve listens on <root>/.phonon/daemon.sock and builds the file list.
@@ -97,6 +148,24 @@ func Serve(ctx context.Context, root string) error {
 
 // Serve accepts one JSON frame per connection.
 func (d *Daemon) Serve(ctx context.Context) error {
+	defer d.closeBackend()
+	rfd, err := unix.Open(d.root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	rootFile := os.NewFile(uintptr(rfd), d.root)
+	d.rootMu.Lock()
+	d.rootFile = rootFile
+	d.rootMu.Unlock()
+	defer func() {
+		d.rootMu.Lock()
+		rf := d.rootFile
+		d.rootFile = nil
+		d.rootMu.Unlock()
+		if rf != nil {
+			_ = rf.Close()
+		}
+	}()
 	dirFile, err := openStateDir(d.root)
 	if err != nil {
 		return err
@@ -110,6 +179,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	if err := stateDirMatches(dirFile, dir); err != nil {
 		return err
 	}
+	d.cleanupTmp(true)
 	d.setLogDir(dir)
 	sock := filepath.Join(dir, "daemon.sock")
 	ln, err := net.Listen("unix", sock)
@@ -124,10 +194,15 @@ func (d *Daemon) Serve(ctx context.Context) error {
 		ln.Close()
 		return err
 	}
-	d.bg.Add(1)
+	defer d.cleanupTmp(true)
+	d.bg.Add(2)
 	go func() {
 		defer d.bg.Done()
 		d.Build(ctx)
+	}()
+	go func() {
+		defer d.bg.Done()
+		d.tmpLoop(ctx)
 	}()
 	defer d.bg.Wait()
 	go func() {
@@ -144,12 +219,18 @@ func (d *Daemon) Serve(ctx context.Context) error {
 			}
 			return err
 		}
-		go d.handleConn(ctx, conn)
+		d.bg.Add(1)
+		go func(c net.Conn) {
+			defer d.bg.Done()
+			d.handleConn(ctx, c)
+		}(conn)
 	}
 }
 
 func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	var req query.Request
 	if err := query.ReadFrame(conn, &req); err != nil {
 		return
@@ -176,6 +257,10 @@ func (d *Daemon) Handle(ctx context.Context, req query.Request) query.Response {
 		return d.callers(ctx, req)
 	case "map":
 		return d.symbolMap(ctx, req)
+	case "pack":
+		return d.pack(ctx, req)
+	case "tokens":
+		return d.exportTokens(ctx, req)
 	default:
 		return d.fail("invalid_query", "unknown operation")
 	}
@@ -193,6 +278,11 @@ func (d *Daemon) Build(ctx context.Context) error {
 	}
 	d.setLogDir(dir)
 	d.snapDir = filepath.Join(dir, "snapshot")
+	if snapErr := ensureDir(d.snapDir); snapErr != nil {
+		d.bumpError()
+		d.once.Do(func() { close(d.ready) })
+		return snapErr
+	}
 	tLoad := time.Now()
 	loaded := d.store.Load(d.snapDir)
 	loadMs := time.Since(tLoad).Milliseconds()
@@ -261,11 +351,16 @@ func (d *Daemon) Build(ctx context.Context) error {
 	d.mu.Unlock()
 	d.logf("INFO phase=ready total_ms=%d load_ms=%d walk_ms=%d trigram_ms=%d symbol_ms=%d index_bytes=%d errors=%d",
 		loadMs+walkMs+trigramMs+symbolMs, loadMs, walkMs, trigramMs, symbolMs, indexBytes, errs)
-	d.bg.Add(1)
+	d.bg.Add(2)
 	go func() {
 		defer d.bg.Done()
 		d.watch(ctx, dirs)
 	}()
+	go func() {
+		defer d.bg.Done()
+		d.embedLoop(ctx)
+	}()
+	d.embedPass(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -429,6 +524,9 @@ func (d *Daemon) search(ctx context.Context, req query.Request) query.Response {
 		}
 		return d.fail("cancelled", "request cancelled")
 	}
+	if req.Semantic {
+		return d.semanticSearch(ctx, req)
+	}
 	view := d.store.View()
 	result, err := search.Search(ctx, d.root, view, search.Opts{
 		Query:         req.Query,
@@ -460,6 +558,169 @@ func (d *Daemon) search(ctx context.Context, req query.Request) query.Response {
 	resp.Truncated = result.Truncated
 	resp.Hits = hits
 	return resp
+}
+
+func (d *Daemon) semanticSearch(ctx context.Context, req query.Request) query.Response {
+	view := d.store.View()
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	lex, err := tokens.LexicalHits(ctx, d.root, view, req.Query, tokens.LexOpts{
+		Regex:         req.Regex,
+		CaseSensitive: req.Case,
+		Word:          req.Word,
+		Glob:          req.Glob,
+		MaxFiles:      limit,
+		MaxPerFile:    req.PerFile,
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return d.fail("cancelled", "request cancelled")
+		}
+		return d.fail("invalid_query", err.Error())
+	}
+	glob, err := search.CompileGlob(req.Glob)
+	if err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
+	pathOf := make(map[uint32]string, len(view.Files))
+	for _, file := range view.Files {
+		pathOf[file.ID] = file.Path
+	}
+	vecHits, vecPartial := d.vectorHits(ctx, req.Query)
+	vec := make([]tokens.RankInput, 0, len(vecHits))
+	for _, hit := range vecHits {
+		if glob != nil && !glob.MatchString(pathOf[hit.FileID]) {
+			continue
+		}
+		vec = append(vec, tokens.RankInput{SymbolID: hit.SymbolID, FileID: hit.FileID})
+	}
+	ranked := tokens.Rank(view, vec, lex.Hits, req.Query)
+	if glob != nil {
+		filtered := ranked[:0]
+		for _, row := range ranked {
+			if glob.MatchString(pathOf[row.FileID]) {
+				filtered = append(filtered, row)
+			}
+		}
+		ranked = filtered
+	}
+	truncated := lex.Truncated || len(ranked) > limit
+	if limit > len(ranked) {
+		limit = len(ranked)
+	}
+	byID := make(map[uint64]store.Symbol, len(view.Symbols))
+	for _, sym := range view.Symbols {
+		byID[sym.ID] = sym
+	}
+	hits := make([]query.Hit, 0, limit)
+	for _, row := range ranked[:limit] {
+		sym, ok := byID[row.SymbolID]
+		if !ok {
+			continue
+		}
+		hits = append(hits, query.Hit{
+			Path: pathOf[sym.FileID], Line: sym.StartLine, Kind: sym.Kind, Name: sym.Name, Symbol: sym.ID,
+		})
+	}
+	resp := d.statusResponse(false)
+	resp.OK = true
+	resp.Partial = lex.Partial || vecPartial
+	resp.Scanned = lex.Scanned
+	resp.Truncated = truncated
+	resp.Semantic = true
+	resp.Hits = hits
+	return resp
+}
+
+// vectorHits embeds text and searches the resident set.
+// The bool is true when the vector list is incomplete.
+func (d *Daemon) vectorHits(ctx context.Context, text string) ([]tokens.VectorHit, bool) {
+	if !embed.EmbeddingsEnabled() || strings.TrimSpace(text) == "" {
+		return nil, true
+	}
+	cfg, ok := d.cachedEmbedConfig()
+	if !ok {
+		d.closeBackend()
+		return nil, true
+	}
+	spec, err := embed.Lookup(cfg.Model)
+	if err != nil || spec.ID == "none" || spec.Pooling == "" {
+		d.closeBackend()
+		return nil, true
+	}
+	dims := spec.DefaultDims
+	if cfg.Dims > 0 && cfg.Dims <= spec.NativeDims && cfg.Dims%8 == 0 {
+		dims = cfg.Dims
+		spec.DefaultDims = dims
+	}
+	d.mu.Lock()
+	set := d.vecs
+	embedding := d.embedding
+	unavailable := d.embedUnavailable
+	model, width := d.vecModel, d.vecDims
+	d.mu.Unlock()
+	if unavailable || set == nil || set.Len() == 0 || model != spec.ID || width != dims {
+		return nil, true
+	}
+	backend, err := d.session(spec)
+	if err != nil {
+		return nil, true
+	}
+	vecs, err := backend.Embed(ctx, []string{spec.FormatQuery(text)})
+	if err != nil || len(vecs) != 1 {
+		return nil, true
+	}
+	found, err := set.Search(vecs[0], 128)
+	if err != nil {
+		return nil, true
+	}
+	hits := make([]tokens.VectorHit, len(found))
+	for i, hit := range found {
+		hits[i] = tokens.VectorHit{SymbolID: hit.SymbolID, FileID: hit.FileID, Score: float64(hit.Score)}
+	}
+	return hits, embedding
+}
+
+// session returns the resident backend for spec, opening it once per model and width.
+func (d *Daemon) session(spec embed.ModelSpec) (embed.Backend, error) {
+	d.backendMu.Lock()
+	defer d.backendMu.Unlock()
+	if d.backend != nil && d.backendModel == spec.ID && d.backendDims == spec.DefaultDims {
+		return d.backend, nil
+	}
+	if d.backend != nil {
+		_ = d.backend.Close()
+		d.backend = nil
+	}
+	backend, err := d.openBackend(spec)
+	if err != nil {
+		return nil, err
+	}
+	d.backend = backend
+	d.backendModel = spec.ID
+	d.backendDims = spec.DefaultDims
+	return backend, nil
+}
+
+func (d *Daemon) closeBackend() {
+	d.backendMu.Lock()
+	defer d.backendMu.Unlock()
+	if d.backend != nil {
+		_ = d.backend.Close()
+		d.backend = nil
+	}
+}
+
+func (d *Daemon) selectedProvider() string {
+	d.backendMu.Lock()
+	b := d.backend
+	d.backendMu.Unlock()
+	if b == nil {
+		return ""
+	}
+	return b.Info().Provider
 }
 
 func (d *Daemon) waitSearch(ctx context.Context, partial bool) error {
@@ -501,6 +762,72 @@ func (d *Daemon) waitReady(ctx context.Context) error {
 	}
 }
 
+func (d *Daemon) embeddingStatus() (model, accel, suffix string) {
+	if !embed.EmbeddingsEnabled() {
+		return "", "", ""
+	}
+	cfg, ok := d.cachedEmbedConfig()
+	if !ok {
+		return "", "", ""
+	}
+	spec, err := embed.Lookup(cfg.Model)
+	if err != nil || spec.ID == "none" || spec.Pooling == "" {
+		return "", "", ""
+	}
+	dir, err := embed.CacheDir()
+	if err != nil {
+		return spec.ID, cfg.Accelerator, ""
+	}
+	lock := filepath.Join(dir, "models", spec.ID+".lock")
+	if _, err := os.Stat(lock); err != nil {
+		return spec.ID, cfg.Accelerator, ""
+	}
+	if active, pct := embed.DownloadStatus(dir, spec.ID); active {
+		suffix = fmt.Sprintf(" Downloading %s (%d%%).", spec.ID, pct)
+	}
+	return spec.ID, cfg.Accelerator, suffix
+}
+
+func (d *Daemon) cachedEmbedConfig() (embed.Config, bool) {
+	path, err := embed.ConfigPath()
+	if err != nil {
+		return embed.Config{}, false
+	}
+	envModel := os.Getenv("PHONON_MODEL")
+	st, statErr := os.Stat(path)
+	if statErr != nil {
+		d.embedMu.Lock()
+		d.embedCfgOK = false
+		d.embedMu.Unlock()
+		cfg, loadErr := embed.LoadConfig()
+		if loadErr != nil {
+			return embed.Config{}, false
+		}
+		return cfg, true
+	}
+	d.embedMu.Lock()
+	if d.embedCfgOK && d.embedPath == path && d.embedMod.Equal(st.ModTime()) && d.embedSize == st.Size() && d.embedEnv == envModel {
+		cfg := d.embedCfg
+		d.embedMu.Unlock()
+		return cfg, true
+	}
+	d.embedMu.Unlock()
+	cfg, loadErr := embed.LoadConfig()
+	d.embedMu.Lock()
+	defer d.embedMu.Unlock()
+	if loadErr != nil {
+		d.embedCfgOK = false
+		return embed.Config{}, false
+	}
+	d.embedPath = path
+	d.embedMod = st.ModTime()
+	d.embedSize = st.Size()
+	d.embedEnv = envModel
+	d.embedCfg = cfg
+	d.embedCfgOK = true
+	return cfg, true
+}
+
 func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 	view := d.store.View()
 	d.mu.Lock()
@@ -532,12 +859,31 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 	if !indexPartial {
 		partial = false
 	}
+	msg := message(phase, indexed, listed, symbolled, toSymbol, downloading, unavailable)
+	model, accel, suffix := d.embeddingStatus()
+	d.mu.Lock()
+	embedding, embedUnavailable := d.embedding, d.embedUnavailable
+	chunksDone, chunksTotal := d.chunksDone, d.chunksTotal
+	filesEmbedded, chunksEmbedded, embedMs := d.filesEmbedded, d.chunksEmbedded, d.embedMs
+	d.mu.Unlock()
+	if model == "" {
+		filesEmbedded, chunksEmbedded, embedMs = 0, 0, 0
+	}
+	statusPhase := phase
+	if phase == "ready" && embedding {
+		statusPhase = "embedding"
+		msg = fmt.Sprintf("Symbols ready. Embeddings %d/%d.", chunksDone, chunksTotal)
+	}
+	if suffix == "" && model != "" && embedUnavailable {
+		suffix = " Embeddings unavailable; using lexical and symbol index."
+	}
+	msg += suffix
 	return query.Response{
 		OK:      true,
 		Partial: partial,
 		Status: query.Status{
-			Phase:          phase,
-			Message:        message(phase, indexed, listed, symbolled, toSymbol, downloading, unavailable),
+			Phase:          statusPhase,
+			Message:        msg,
 			FilesListed:    listed,
 			FilesIndexed:   indexed,
 			FilesSymbolled: symbolled,
@@ -550,6 +896,12 @@ func (d *Daemon) statusResponse(indexPartial bool) query.Response {
 			SymbolMs:       symbolMs,
 			SaveMs:         saveMs,
 			IndexBytes:     indexBytes,
+			FilesEmbedded:  filesEmbedded,
+			ChunksEmbedded: chunksEmbedded,
+			EmbedMs:        embedMs,
+			Accelerator:    accel,
+			Provider:       d.selectedProvider(),
+			Model:          model,
 		},
 	}
 }
@@ -659,6 +1011,7 @@ func (d *Daemon) applyPath(full string) {
 			d.store.Swap(store.Update{Deleted: []uint32{id}, Phase: "symbols"})
 			d.finishPhase()
 			d.noteDirty()
+			d.markEmbed(id)
 			d.logf("INFO phase=watch path=%q action=delete", rel)
 		}
 		d.refreshCounts()
@@ -667,6 +1020,7 @@ func (d *Daemon) applyPath(full string) {
 	if old, ok := d.record(rel); ok && old.Trigrammed && old.Size == file.Size && bytes.Equal(old.Hash, file.Hash) {
 		if !old.Symbolled && old.Hash != nil {
 			d.symbolOne(old)
+			d.markEmbed(old.ID)
 		}
 		return
 	}
@@ -687,8 +1041,12 @@ func (d *Daemon) applyPath(full string) {
 	d.logf("INFO phase=watch path=%q action=update size=%d", rel, file.Size)
 	if rec, ok := d.record(rel); ok && rec.Hash != nil {
 		d.symbolOne(rec)
+		d.markEmbed(rec.ID)
 	} else {
 		d.finishPhase()
+		if ok {
+			d.markEmbed(rec.ID)
+		}
 	}
 	d.noteDirty()
 	d.refreshCounts()
@@ -1067,16 +1425,298 @@ func (d *Daemon) symbolMap(ctx context.Context, req query.Request) query.Respons
 	if req.Budget < 0 {
 		return d.fail("invalid_query", "limit must be at least 1")
 	}
+	if err := validateTokenizerSpec(req.Tokenizer); err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
+	tok, err := tokens.Open(req.Tokenizer)
+	if err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
 	if err := d.waitSymbols(ctx); err != nil {
 		return d.waitErr(err, "symbol index is not ready")
 	}
 	resp := d.statusResponse(true)
 	resp.OK = true
 	view := d.store.View()
-	lines, syms := symbols.MapSymbols(view, req.Query, req.Budget)
+	lines, syms := symbols.MapSymbolsWith(view, req.Query, req.Budget, tok.Count)
 	resp.Lines = lines
 	resp.Symbols = refs(view, syms, 0)
 	return resp
+}
+
+func (d *Daemon) pack(ctx context.Context, req query.Request) query.Response {
+	if req.Budget < 0 {
+		return d.fail("invalid_query", "tokens must be at least 1")
+	}
+	if req.Focal < 0 || req.Focal > 100 {
+		return d.fail("invalid_query", "focal must be between 0 and 100")
+	}
+	if err := validateTokenizerSpec(req.Tokenizer); err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
+	tok, err := tokens.Open(req.Tokenizer)
+	if err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
+	if !req.Partial {
+		if err := d.waitSymbols(ctx); err != nil {
+			return d.waitErr(err, "symbol index is not ready")
+		}
+	} else {
+		if err := d.waitReady(ctx); err != nil {
+			return d.waitErr(err, "file list is not published")
+		}
+	}
+	resp := d.statusResponse(true)
+	resp.OK = true
+	view := d.store.View()
+	vecHits, vecPartial := d.vectorHits(ctx, req.Query)
+	packer := &tokens.Packer{Tokenizer: tok}
+	res := packer.Pack(ctx, view, vecHits, req.Query, tokens.PackOpts{
+		Root:      d.root,
+		Budget:    req.Budget,
+		FocalPct:  req.Focal,
+		Prune:     req.Prune,
+		Tokenizer: tok,
+	})
+	resp.Partial = resp.Partial || res.Partial || vecPartial
+	resp.Pack = packToWire(res)
+	return resp
+}
+
+func packToWire(res tokens.PackResult) *query.PackResult {
+	focal := make([]query.PackFocal, len(res.Focal))
+	for i, item := range res.Focal {
+		focal[i] = query.PackFocal{
+			Path:      item.Path,
+			Line:      item.StartLine,
+			EndLine:   item.EndLine,
+			Kind:      item.Kind,
+			Name:      item.Name,
+			Tokens:    item.Tokens,
+			ChunkHash: item.ChunkHash,
+			Code:      item.Code,
+		}
+	}
+	neighbors := make([]query.PackNeighbor, len(res.Neighbors))
+	for i, item := range res.Neighbors {
+		neighbors[i] = query.PackNeighbor{
+			Path: item.Path,
+			Line: item.StartLine,
+			Kind: item.Kind,
+			Sig:  item.Sig,
+		}
+	}
+	peripheral := make([]query.PackPeripheral, len(res.Peripheral))
+	for i, item := range res.Peripheral {
+		peripheral[i] = query.PackPeripheral{
+			Path:    item.Path,
+			Symbols: strings.Join(item.Symbols, ";"),
+		}
+	}
+	return &query.PackResult{
+		TokensUsed: res.TokensUsed,
+		Budget:     res.Budget,
+		Tokenizer:  res.Tokenizer,
+		Tier1:      res.Tier1,
+		Tier2:      res.Tier2,
+		Tier3:      res.Tier3,
+		Focal:      focal,
+		Neighbors:  neighbors,
+		Peripheral: peripheral,
+	}
+}
+
+type vecSource struct{ set *vectors.Set }
+
+func (v vecSource) Dims() int { return v.set.Dims() }
+
+func (v vecSource) Chunks() []tokens.VecChunk {
+	recs := v.set.Records()
+	out := make([]tokens.VecChunk, len(recs))
+	for i, r := range recs {
+		out[i] = tokens.VecChunk{
+			Hash:      r.Hash,
+			FileID:    r.FileID,
+			SymbolID:  r.SymbolID,
+			StartLine: r.StartLine,
+			EndLine:   r.EndLine,
+		}
+	}
+	return out
+}
+
+func (v vecSource) Gather(hashes [][32]byte, dtype string) ([]byte, []float32, error) {
+	return v.set.Gather(hashes, dtype)
+}
+
+func (d *Daemon) activeVectors() (*vectors.Set, string, bool) {
+	if !embed.EmbeddingsEnabled() {
+		return nil, "", false
+	}
+	cfg, ok := d.cachedEmbedConfig()
+	if !ok {
+		d.closeBackend()
+		return nil, "", false
+	}
+	spec, err := embed.Lookup(cfg.Model)
+	if err != nil || spec.ID == "none" || spec.Pooling == "" {
+		d.closeBackend()
+		return nil, "", false
+	}
+	dims := spec.DefaultDims
+	if cfg.Dims > 0 && cfg.Dims <= spec.NativeDims && cfg.Dims%8 == 0 {
+		dims = cfg.Dims
+	}
+	d.mu.Lock()
+	set, embedding, unavailable := d.vecs, d.embedding, d.embedUnavailable
+	model, width := d.vecModel, d.vecDims
+	d.mu.Unlock()
+	if set == nil || set.Len() == 0 || model != spec.ID || width != dims {
+		return nil, spec.ID, embedding || unavailable
+	}
+	return set, spec.ID, embedding || unavailable
+}
+
+func (d *Daemon) exportTokens(ctx context.Context, req query.Request) query.Response {
+	format := req.Format
+	if format == "" {
+		format = "ids"
+	}
+	if format != "ids" && format != "vec" {
+		return d.fail("invalid_query", "unsupported format: "+format)
+	}
+	if req.Budget < 0 {
+		return d.fail("invalid_query", "tokens must be non-negative")
+	}
+	if req.Focal < 0 || req.Focal > 100 {
+		return d.fail("invalid_query", "focal must be between 0 and 100")
+	}
+	if req.DType != "" && req.DType != "fp16" && req.DType != "int8" {
+		return d.fail("invalid_query", "unsupported dtype: "+req.DType)
+	}
+	if err := validateTokenizerSpec(req.Tokenizer); err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
+	var tok tokens.Tokenizer
+	if format == "ids" {
+		var err error
+		tok, err = tokens.Open(req.Tokenizer)
+		if err != nil {
+			return d.fail("invalid_query", err.Error())
+		}
+	}
+	if !req.Partial {
+		if err := d.waitSymbols(ctx); err != nil {
+			return d.waitErr(err, "symbol index is not ready")
+		}
+	} else {
+		if err := d.waitReady(ctx); err != nil {
+			return d.waitErr(err, "file list is not published")
+		}
+	}
+	resp := d.statusResponse(true)
+	resp.OK = true
+	view := d.store.View()
+
+	if format == "vec" {
+		vecSet, vecModel, embedding := d.activeVectors()
+		var vecHits []tokens.VectorHit
+		vecPartial := true
+		if vecSet != nil && vecSet.Len() > 0 && strings.TrimSpace(req.Query) != "" {
+			vecHits, vecPartial = d.vectorHits(ctx, req.Query)
+		}
+		var src tokens.VectorSource
+		if vecSet != nil {
+			src = vecSource{vecSet}
+		}
+		res, err := (&tokens.TokenExporter{}).Export(ctx, view, vecHits, req.Query, tokens.ExportOpts{
+			Root:     d.root,
+			Format:   "vec",
+			DType:    req.DType,
+			Budget:   req.Budget,
+			FocalPct: req.Focal,
+			Vectors:  src,
+			Model:    vecModel,
+		})
+		if err != nil {
+			return d.fail("invalid_query", err.Error())
+		}
+		resp.Partial = resp.Partial || res.Partial || vecPartial || embedding
+		resp.Tokens = &query.TokensResult{
+			Format:     res.Format,
+			Model:      res.Model,
+			DType:      res.DType,
+			Shape:      res.Shape,
+			Budget:     res.Budget,
+			TokensUsed: res.TokensUsed,
+			Spans:      toQuerySpans(res.Spans),
+			Tensor:     res.Tensor,
+			Scales:     res.Scales,
+		}
+		if d.needsTensorSpill(resp) {
+			if err := d.spillVecResponse(&resp, res.Tensor); err != nil {
+				return d.fail("io_error", err.Error())
+			}
+		}
+		return resp
+	}
+
+	exp := &tokens.TokenExporter{Tokenizer: tok}
+	res, err := exp.Export(ctx, view, nil, req.Query, tokens.ExportOpts{
+		Root:      d.root,
+		Format:    format,
+		DType:     req.DType,
+		Budget:    req.Budget,
+		FocalPct:  req.Focal,
+		Prune:     req.Prune,
+		Tokenizer: tok,
+	})
+	if err != nil {
+		return d.fail("invalid_query", err.Error())
+	}
+	resp.Partial = resp.Partial || res.Partial
+	resp.Tokens = &query.TokensResult{
+		Format:     res.Format,
+		Tokenizer:  res.Tokenizer,
+		Budget:     res.Budget,
+		TokensUsed: res.TokensUsed,
+		IDs:        res.IDs,
+		Spans:      toQuerySpans(res.Spans),
+	}
+	return resp
+}
+
+func toQuerySpans(src []tokens.TokenSpan) []query.TokenSpan {
+	spans := make([]query.TokenSpan, len(src))
+	for i, sp := range src {
+		spans[i] = query.TokenSpan{
+			Tier:       sp.Tier,
+			SymbolID:   sp.SymbolID,
+			Path:       sp.Path,
+			StartLine:  sp.StartLine,
+			EndLine:    sp.EndLine,
+			StartToken: sp.StartToken,
+			EndToken:   sp.EndToken,
+			ChunkHash:  sp.ChunkHash,
+		}
+	}
+	return spans
+}
+
+func validateTokenizerSpec(spec string) error {
+	switch spec {
+	case "", "o200k_base", "cl100k_base":
+		return nil
+	default:
+		if !filepath.IsAbs(spec) {
+			return fmt.Errorf("tokenizer path must be absolute")
+		}
+		if hasDotDot(spec) {
+			return fmt.Errorf("tokenizer path cannot contain ..")
+		}
+		return nil
+	}
 }
 
 func (d *Daemon) waitSymbols(ctx context.Context) error {
@@ -1142,20 +1782,36 @@ func split(rel string) []string {
 	return out
 }
 
-func ensureStateDir(root string) (string, error) {
-	dir := filepath.Join(root, ".phonon")
+func ensureDir(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			return "", err
+			return err
 		}
 		if err := os.Mkdir(dir, 0o700); err != nil {
-			return "", err
+			return err
 		}
-		return dir, nil
+		return nil
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", fmt.Errorf(".phonon is a symlink")
+		return fmt.Errorf("%s is a symlink", filepath.Base(dir))
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), dir)
+	defer f.Close()
+	if err := f.Chmod(0o700); err != nil {
+		return err
+	}
+	return stateDirMatches(f, dir)
+}
+
+func ensureStateDir(root string) (string, error) {
+	dir := filepath.Join(root, ".phonon")
+	if err := ensureDir(dir); err != nil {
+		return "", err
 	}
 	return dir, nil
 }
@@ -1234,3 +1890,311 @@ func writePid(dir *os.File) error {
 }
 
 var errNotReady = errors.New("not ready")
+
+const embedBatchSize = 16
+
+func (d *Daemon) markEmbed(fileID uint32) {
+	if fileID == 0 {
+		return
+	}
+	d.mu.Lock()
+	d.embedDirty[fileID] = true
+	d.mu.Unlock()
+	select {
+	case d.embedKick <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) requeueEmbed(dirty map[uint32]bool) {
+	d.mu.Lock()
+	if dirty == nil {
+		d.embedFull = true
+	} else {
+		for id := range dirty {
+			d.embedDirty[id] = true
+		}
+	}
+	d.mu.Unlock()
+	select {
+	case d.embedKick <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) embedLoop(ctx context.Context) {
+	var timer *time.Timer
+	var fire <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-d.embedKick:
+			if timer == nil {
+				timer = time.NewTimer(d.embedQuiet)
+				fire = timer.C
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(d.embedQuiet)
+			}
+		case <-fire:
+			timer = nil
+			fire = nil
+			d.mu.Lock()
+			full := d.embedFull
+			d.embedFull = false
+			dirty := d.embedDirty
+			d.embedDirty = map[uint32]bool{}
+			d.mu.Unlock()
+			if full {
+				d.embedPass(ctx, nil)
+			} else if len(dirty) > 0 {
+				d.embedPass(ctx, dirty)
+			}
+		}
+	}
+}
+
+func (d *Daemon) embedPass(ctx context.Context, dirty map[uint32]bool) {
+	d.embedRun.Lock()
+	defer d.embedRun.Unlock()
+	if ctx.Err() != nil || !embed.EmbeddingsEnabled() {
+		return
+	}
+	cfg, ok := d.cachedEmbedConfig()
+	if !ok {
+		d.closeBackend()
+		d.mu.Lock()
+		d.embedUnavailable = false
+		d.mu.Unlock()
+		return
+	}
+	spec, err := embed.Lookup(cfg.Model)
+	if err != nil || spec.ID == "none" || spec.Pooling == "" {
+		d.closeBackend()
+		d.mu.Lock()
+		d.embedUnavailable = false
+		d.mu.Unlock()
+		return
+	}
+	dims := spec.DefaultDims
+	if cfg.Dims > 0 && cfg.Dims <= spec.NativeDims && cfg.Dims%8 == 0 {
+		dims = cfg.Dims
+		spec.DefaultDims = dims
+	}
+	if dims <= 0 || dims%8 != 0 {
+		d.mu.Lock()
+		d.embedUnavailable = true
+		d.mu.Unlock()
+		return
+	}
+	if dir, err := embed.CacheDir(); err == nil {
+		if active, _ := embed.DownloadStatus(dir, spec.ID); active {
+			d.requeueEmbed(dirty)
+			return
+		}
+	}
+	var vecPath string
+	if d.snapDir != "" {
+		vecPath = filepath.Join(d.snapDir, "vectors.bin")
+	}
+	d.mu.Lock()
+	cur := d.vecs
+	sameSpace := cur != nil && d.vecModel == spec.ID && d.vecDims == dims
+	d.mu.Unlock()
+	onDisk := sameSpace && vecPath != ""
+	if !sameSpace {
+		var loaded bool
+		if vecPath != "" {
+			cur, loaded = vectors.Load(vecPath, spec.ID, dims)
+			onDisk = loaded
+		}
+		if !loaded {
+			cur = vectors.New(spec.ID, dims)
+			dirty = nil
+		}
+	}
+
+	view := d.store.View()
+	fileByID := make(map[uint32]store.FileRecord, len(view.Files))
+	for _, f := range view.Files {
+		fileByID[f.ID] = f
+	}
+	var targets []store.FileRecord
+	var deleted []uint32
+	if dirty == nil {
+		for _, f := range view.Files {
+			if f.Hash != nil {
+				targets = append(targets, f)
+			}
+		}
+		for _, id := range cur.FileIDs() {
+			if f, ok := fileByID[id]; !ok || f.Hash == nil {
+				deleted = append(deleted, id)
+			}
+		}
+	} else {
+		for id := range dirty {
+			if f, ok := fileByID[id]; ok && f.Hash != nil {
+				targets = append(targets, f)
+			} else {
+				deleted = append(deleted, id)
+			}
+		}
+	}
+	targetSet := make(map[uint32]bool, len(targets))
+	for _, f := range targets {
+		targetSet[f.ID] = true
+	}
+	symsByFile := make(map[uint32][]store.Symbol, len(targets))
+	for _, sym := range view.Symbols {
+		if targetSet[sym.FileID] {
+			symsByFile[sym.FileID] = append(symsByFile[sym.FileID], sym)
+		}
+	}
+
+	type pendingItem struct {
+		fileID uint32
+		idx    int
+		text   string
+	}
+	count := tokens.Default().Count
+	updatedFiles := make(map[uint32][]vectors.Entry, len(targets))
+	var missing []pendingItem
+	reused := 0
+	totalChunks := 0
+	for _, file := range targets {
+		body, readErr := index.Contents(d.root, file.Path)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
+				deleted = append(deleted, file.ID)
+			} else {
+				d.logError("embed_read", file.Path, readErr)
+			}
+			continue
+		}
+		chunks := vectors.Chunks(spec, file.ID, file.Path, body, symsByFile[file.ID], count)
+		entries := make([]vectors.Entry, len(chunks))
+		for i, c := range chunks {
+			entries[i].Record = vectors.Record{
+				Hash:      c.Hash,
+				FileID:    file.ID,
+				SymbolID:  c.SymbolID,
+				StartLine: uint32(c.StartLine),
+				EndLine:   uint32(c.EndLine),
+				Tokens:    uint32(c.Tokens),
+			}
+			if cur.Has(c.Hash) {
+				reused++
+			} else {
+				missing = append(missing, pendingItem{fileID: file.ID, idx: i, text: c.Text})
+			}
+		}
+		updatedFiles[file.ID] = entries
+		totalChunks += len(chunks)
+	}
+
+	t0 := time.Now()
+	if len(missing) > 0 {
+		backend, err := d.session(spec)
+		if err != nil {
+			d.logf("WARN stage=embed err=%v", err)
+			d.mu.Lock()
+			d.embedding = false
+			d.embedUnavailable = true
+			d.mu.Unlock()
+			return
+		}
+		d.mu.Lock()
+		d.embedding = true
+		d.embedUnavailable = false
+		d.chunksDone = reused
+		d.chunksTotal = totalChunks
+		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			d.embedding = false
+			d.mu.Unlock()
+		}()
+		texts := make([]string, 0, embedBatchSize)
+		for i := 0; i < len(missing); i += embedBatchSize {
+			if ctx.Err() != nil {
+				return
+			}
+			batch := missing[i:min(i+embedBatchSize, len(missing))]
+			texts = texts[:0]
+			for _, item := range batch {
+				texts = append(texts, item.text)
+			}
+			vecs, err := backend.Embed(ctx, texts)
+			badWidth := -1
+			if err == nil && len(vecs) == len(batch) {
+				for _, v := range vecs {
+					if len(v) != dims {
+						badWidth = len(v)
+						break
+					}
+				}
+			}
+			if err != nil || len(vecs) != len(batch) || badWidth >= 0 {
+				if ctx.Err() == nil {
+					switch {
+					case err != nil:
+						d.logf("WARN stage=embed err=%v", err)
+					case badWidth >= 0:
+						d.logf("WARN stage=embed err=bad_width got=%d want=%d", badWidth, dims)
+					default:
+						d.logf("WARN stage=embed err=short_batch got=%d want=%d", len(vecs), len(batch))
+					}
+					d.mu.Lock()
+					d.embedUnavailable = true
+					d.mu.Unlock()
+				}
+				return
+			}
+			for j, item := range batch {
+				updatedFiles[item.fileID][item.idx].Vec = vecs[j]
+			}
+			d.mu.Lock()
+			d.chunksDone += len(batch)
+			d.mu.Unlock()
+		}
+	}
+
+	next := cur.Swap(vectors.Update{Files: updatedFiles, Deleted: deleted})
+	if vecPath != "" && (!onDisk || !next.Equal(cur)) {
+		if err := next.Save(vecPath); err != nil {
+			d.logError("vectors_save", vecPath, err)
+			d.mu.Lock()
+			d.embedding = false
+			d.embedUnavailable = true
+			d.mu.Unlock()
+			return
+		}
+	}
+	durMs := time.Since(t0).Milliseconds()
+	d.mu.Lock()
+	d.vecs = next
+	d.vecModel = spec.ID
+	d.vecDims = dims
+	d.embedding = false
+	d.embedUnavailable = false
+	d.filesEmbedded = next.Files()
+	d.chunksEmbedded = next.Len()
+	if len(missing) > 0 {
+		d.embedMs = durMs
+	}
+	d.mu.Unlock()
+	d.logf("INFO phase=embedding duration_ms=%d files=%d chunks=%d embedded=%d reused=%d",
+		durMs, next.Files(), next.Len(), len(missing), reused)
+}
