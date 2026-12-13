@@ -155,3 +155,49 @@ jobs:
           done
           test ! -e "$repo/.phonon/daemon.sock"
           test -z "$(find "$repo/.phonon/tmp" -name 'vec-*.bin' 2>/dev/null || true)"
+
+  release-package:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          check-latest: true
+      - name: Build and pack release archive
+        run: |
+          set -euo pipefail
+          rm -rf stage dist
+          mkdir -p stage/skills/phonon dist
+          go build -tags notreesitter -o stage/phonon ./cmd/phonon
+          cp install-agents.sh stage/install-agents.sh
+          cp skills/phonon/SKILL.md stage/skills/phonon/SKILL.md
+          chmod 755 stage/phonon stage/install-agents.sh
+          tar -C stage -czf dist/phonon_ci_linux_amd64.tar.gz phonon install-agents.sh skills
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-ci-linux-amd64
+          path: dist/phonon_ci_linux_amd64.tar.gz
+
+  release-verify:
+    needs: [release-package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-ci-linux-amd64
+          path: dist
+      - name: Verify archive contents and checksum
+        run: |
+          set -euo pipefail
+          tar_list=$(tar -tzf dist/phonon_ci_linux_amd64.tar.gz)
+          for req in phonon install-agents.sh skills/phonon/SKILL.md; do
+            printf '%s\n' "$tar_list" | grep -qx "$req"
+          done
+          (cd dist && sha256sum phonon_ci_linux_amd64.tar.gz > checksums.txt && sha256sum -c checksums.txt)

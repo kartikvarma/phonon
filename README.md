@@ -56,7 +56,7 @@ The skill is copied to `~/.agents/skills/phonon/`. Claude Code, Codex, and Pi al
   - **macOS (Apple Silicon):** `CoreML` → `CPU`
   - **macOS (Intel):** `CPU`
   - **Linux (`amd64`):** `CUDA` (requires host CUDA 12 + cuDNN 9) → `MIGraphX` (AMD `/dev/kfd`, requires host ROCm/MIGraphX) → `OpenVINO` → `CPU`
-  - **Linux (`arm64`):** `CPU`
+  - **Linux (`arm64`):** probes the same order and selects `CPU` (the pinned `arm64` runtime library includes CPU EP only)
 
 ## Debugging & telemetry
 
